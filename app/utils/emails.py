@@ -10,7 +10,11 @@ from pydantic import EmailStr
 
 load_dotenv()
 
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://collab-farm-zeta.vercel.app").rstrip("/")
+_FRONTEND_BASE_URL = (
+    FRONTEND_URL[:-len("/login")] if FRONTEND_URL.endswith("/login") else FRONTEND_URL
+)
+LOGIN_URL = f"{_FRONTEND_BASE_URL}/login"
 BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
 
 # CollabFarm Email Design Tokens (Base Green Palette)
@@ -313,7 +317,7 @@ async def send_welcome_email(
   </tr>
 </table>
 
-{_render_cta_button("Go to CollabFarm", FRONTEND_URL)}
+{_render_cta_button("Go to CollabFarm", LOGIN_URL)}
 
 <p style="margin: 8px 0 0 0; color: {TEXT_BODY};">
   Warm regards,<br />
@@ -393,7 +397,7 @@ def send_verification_email_background(
 def send_reset_email_background(
     email: str, token: str, background_tasks: BackgroundTasks
 ) -> None:
-    reset_link = f"{FRONTEND_URL}/reset-password?token={quote(token, safe='')}"
+    reset_link = f"{_FRONTEND_BASE_URL}/reset-password?token={quote(token, safe='')}"
     escaped_token = html.escape(token)
     escaped_reset_link = html.escape(reset_link, quote=True)
 
