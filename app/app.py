@@ -47,6 +47,9 @@ from app.routers.admin_package_route import router as admin_package_router
 load_dotenv()
 
 DEBUG = os.getenv("DEBUG", "false").strip().lower() in {"1", "true", "yes"}
+AUTO_CREATE_TABLES = (
+    os.getenv("AUTO_CREATE_TABLES", "false").strip().lower() in {"1", "true", "yes"}
+)
 
 limiter = Limiter(
     key_func=get_remote_address
@@ -55,7 +58,8 @@ limiter = Limiter(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await create_db_and_tables()
+    if AUTO_CREATE_TABLES:
+        await create_db_and_tables()
     yield
 
 app = FastAPI(

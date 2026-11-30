@@ -1,0 +1,668 @@
+import uuid
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.disbursement_model import Disbursement, DisbursementStatus
+from app.models.notification_model import Notification
+from app.models.package_model import PackageReviewStatus, PackageStatus
+from app.models.settlement_model import Settlement, SettlementStatus
+from app.models.user_model import User, UserRole, VerificationStatus
+from app.services import wallet_service
+from tests.conftest import (
+    build_package_payload,
+    create_farmer_in_db,
+    create_user_in_db,
+    login_headers,
+)
+
+
+@pytest.mark.asyncio
+async def test_auth_register_otp_login_refresh_logout_flow(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    sent_emails: list,
+):
+    # 1. Register a new investor account
+    reg_res = await async_client.post(
+        "/auth/register",
+        json={
+            "email": "ada.investor@collabfarm.com",
+            "password": "StrongPassword123!",
+            "confirm_password": "StrongPassword123!",
+            "first_name": "Ada",
+            "last_name": "Okafor",
+            "phone_number": "08011112222",
+            "role": "INVESTOR",
+        },
+    )
+    assert reg_res.status_code == 201, reg_res.text
+    reg_body = reg_res.json()
+    assert reg_body["access_token"]
+    assert reg_body["refresh_token"]
+    assert reg_body["user"]["is_verified"] is False
+
+    # Verify welcome & OTP emails were queued/sent
+    subjects = [mail["subject"] for mail in sent_emails]
+    assert any("Welcome" in s for s in subjects)
+    assert any("Verify Your Email" in s for s in subjects)
+
+    # Read generated 6-digit OTP from DB
+    user = (
+        await db_session.execute(
+            select(User).where(User.email == "ada.investor@collabfarm.com")
+        )
+    ).unique().scalar_one()
+    assert user.email_otp and len(user.email_otp) == 6
+
+    # 2. Wrong OTP should fail
+    bad_otp_res = await async_client.post(
+        "/auth/verify-otp",
+        json={"email": "ada.investor@collabfarm.com", "otp": "000000"},
+    )
+    assert bad_otp_res.status_code == 400
+
+    # 3. Valid OTP verifies account and clears stored OTP
+    ok_otp_res = await async_client.post(
+        "/auth/verify-otp",
+        json={"email": "ada.investor@collabfarm.com", "otp": user.email_otp},
+    )
+    assert ok_otp_res.status_code == 200, ok_otp_res.text
+    assert ok_otp_res.json()["status"] == "success"
+
+    await db_session.refresh(user)
+    assert user.is_verified is True
+    assert user.email_otp is None
+
+    # 4. Login via OAuth2 form data
+    login_res = await async_client.post(
+        "/auth/login",
+        data={
+            "username": "ada.investor@collabfarm.com",
+            "password": "StrongPassword123!",
+        },
+    )
+    assert login_res.status_code == 200, login_res.text
+    login_body = login_res.json()
+    assert login_body["user"]["is_verified"] is True
+    assert login_body["role"] == "INVESTOR"
+
+    # 5. Refresh token exchange
+    refresh_res = await async_client.post(
+        "/auth/refresh",
+        json={"refresh_token": login_body["refresh_token"]},
+    )
+    assert refresh_res.status_code == 200, refresh_res.text
+    new_access = refresh_res.json()["access_token"]
+    assert new_access
+
+    bad_refresh = await async_client.post(
+        "/auth/refresh",
+        json={"refresh_token": "invalid.token.value"},
+    )
+    assert bad_refresh.status_code == 401
+
+    # 6. Logout requires valid bearer token
+    unauth_logout = await async_client.post("/auth/logout")
+    assert unauth_logout.status_code == 401
+
+    auth_logout = await async_client.post(
+        "/auth/logout",
+        headers={"Authorization": f"Bearer {new_access}"},
+    )
+    assert auth_logout.status_code == 200
+    assert auth_logout.json()["status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_kyc_approval_gates_investor_and_cooperative(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    await create_user_in_db(
+        db_session,
+        email="admin.kyc@collabfarm.com",
+        role=UserRole.ADMIN,
+    )
+    investor = await create_user_in_db(
+        db_session,
+        email="unverified.investor@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.NOT_SUBMITTED,
+    )
+    cooperative = await create_user_in_db(
+        db_session,
+        email="unverified.coop@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.NOT_SUBMITTED,
+    )
+
+    admin_hdrs = await login_headers(async_client, "admin.kyc@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "unverified.investor@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "unverified.coop@collabfarm.com")
+
+    # 1. Investor is blocked from wallet & dashboard before KYC approval
+    blocked_wallet = await async_client.get("/wallet/overview", headers=inv_hdrs)
+    assert blocked_wallet.status_code == 403
+    assert blocked_wallet.json()["detail"]["code"] == "PROFILE_VERIFICATION_REQUIRED"
+
+    # Submit investor KYC -> PENDING (still blocked until admin approves)
+    submit_inv = await async_client.post(
+        "/onboard/profile/individual-investor",
+        headers=inv_hdrs,
+        data={
+            "id_number": "NIN-9988776655",
+            "nationality": "Nigerian",
+            "address": "14 Victoria Island, Lagos",
+        },
+        files={"id_file": ("nin.pdf", b"%PDF-1.4 mock id", "application/pdf")},
+    )
+    assert submit_inv.status_code == 201, submit_inv.text
+
+    still_blocked = await async_client.get("/wallet/overview", headers=inv_hdrs)
+    assert still_blocked.status_code == 403
+    assert still_blocked.json()["detail"]["verification_status"] == "pending"
+
+    # Admin sees pending investor and approves
+    pending_investors = await async_client.get(
+        "/admin/investors/pending", headers=admin_hdrs
+    )
+    assert pending_investors.status_code == 200
+    assert pending_investors.json()["total"] == 1
+
+    approve_inv = await async_client.patch(
+        f"/admin/investors/{investor.id}/verification",
+        headers=admin_hdrs,
+        json={"approved": True, "note": "NIN verified"},
+    )
+    assert approve_inv.status_code == 200, approve_inv.text
+    assert approve_inv.json()["verification_status"] == "approved"
+
+    # Investor wallet is now accessible
+    wallet_ok = await async_client.get("/wallet/overview", headers=inv_hdrs)
+    assert wallet_ok.status_code == 200, wallet_ok.text
+
+    # 2. Cooperative submits KYC -> PENDING (GET allowed, POST blocked)
+    submit_coop = await async_client.post(
+        "/onboard/profile/cooperative",
+        headers=coop_hdrs,
+        data={
+            "cooperative_name": "Kano Agro Growers Coop",
+            "year_established": "2018",
+            "registration_number": "COOP-KN-2018-042",
+            "phone_number": "08033334444",
+            "address": "22 Zaria Road, Kano",
+            "lga": "Tarauni",
+            "state": "Kano",
+            "account_number": "0123456789",
+            "bank_name": "Access Bank",
+            "account_name": "Kano Agro Growers Coop",
+        },
+        files={
+            "registration_certificate_file": (
+                "cert.pdf",
+                b"%PDF-1.4 cert",
+                "application/pdf",
+            ),
+            "proof_of_address_file": (
+                "poa.pdf",
+                b"%PDF-1.4 poa",
+                "application/pdf",
+            ),
+        },
+    )
+    assert submit_coop.status_code == 201, submit_coop.text
+
+    # Read allowed while pending
+    coop_list = await async_client.get("/packages/", headers=coop_hdrs)
+    assert coop_list.status_code == 200
+
+    # Write blocked while pending
+    farmer = await create_farmer_in_db(db_session, cooperative_id=cooperative.id)
+    blocked_pkg = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(farmer.id),
+    )
+    assert blocked_pkg.status_code == 403
+    assert "pending admin review" in blocked_pkg.json()["detail"].lower()
+
+    # Admin approves cooperative -> write now succeeds
+    pending_coops = await async_client.get(
+        "/admin/cooperatives/pending", headers=admin_hdrs
+    )
+    assert pending_coops.status_code == 200
+    assert pending_coops.json()["total"] == 1
+
+    approve_coop = await async_client.patch(
+        f"/admin/cooperatives/{cooperative.id}/verification",
+        headers=admin_hdrs,
+        json={"approved": True, "note": "CAC & bank verified"},
+    )
+    assert approve_coop.status_code == 200, approve_coop.text
+    assert approve_coop.json()["verification_status"] == "approved"
+
+    created_pkg = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(farmer.id),
+    )
+    assert created_pkg.status_code == 201, created_pkg.text
+
+
+@pytest.mark.asyncio
+async def test_package_review_negotiation_propose_accept_and_reject(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    await create_user_in_db(
+        db_session, email="admin.pkg@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.pkg@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_user_in_db(
+        db_session,
+        email="inv.pkg@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer = await create_farmer_in_db(db_session, cooperative_id=coop.id)
+
+    admin_hdrs = await login_headers(async_client, "admin.pkg@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.pkg@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.pkg@collabfarm.com")
+
+    # 1. Cooperative creates package -> PENDING_ADMIN & hidden from investors
+    create_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(farmer.id, title="Initial Ginger Package", expected_roi=18.0),
+    )
+    assert create_res.status_code == 201, create_res.text
+    pkg_id = create_res.json()["id"]
+    assert create_res.json()["review_status"] == PackageReviewStatus.PENDING_ADMIN.value
+    assert create_res.json()["status"] == PackageStatus.PENDING.value
+
+    hidden_res = await async_client.get(f"/packages/{pkg_id}", headers=inv_hdrs)
+    assert hidden_res.status_code == 404
+
+    # 2. Admin lists pending packages & proposes edits -> PENDING_COOPERATIVE
+    pending_res = await async_client.get("/admin/packages/pending", headers=admin_hdrs)
+    assert pending_res.status_code == 200
+    assert pending_res.json()["total"] == 1
+
+    proposed_payload = build_package_payload(
+        farmer.id,
+        title="Revised Ginger Package",
+        expected_roi=20.0,
+    )
+    propose_res = await async_client.patch(
+        f"/admin/packages/{pkg_id}/review",
+        headers=admin_hdrs,
+        json={
+            "action": "PROPOSE_EDITS",
+            "note": "Adjust ROI to 20% to match regional benchmark.",
+            "changes": proposed_payload,
+        },
+    )
+    assert propose_res.status_code == 200, propose_res.text
+    assert propose_res.json()["review_status"] == PackageReviewStatus.PENDING_COOPERATIVE.value
+    assert propose_res.json()["proposed_changes"]["expected_roi"] == 20.0
+
+    # 3. Cooperative accepts proposed edits -> APPROVED & ACTIVE & visible to investors
+    accept_res = await async_client.patch(
+        f"/packages/{pkg_id}/review-response",
+        headers=coop_hdrs,
+        json={"accept_edits": True, "note": "Agreed with updated terms"},
+    )
+    assert accept_res.status_code == 200, accept_res.text
+    accepted = accept_res.json()
+    assert accepted["review_status"] == PackageReviewStatus.APPROVED.value
+    assert accepted["status"] == PackageStatus.ACTIVE.value
+    assert accepted["title"] == "Revised Ginger Package"
+    assert accepted["expected_roi"] == 20.0
+    assert accepted["proposed_changes"] is None
+
+    visible_res = await async_client.get(f"/packages/{pkg_id}", headers=inv_hdrs)
+    assert visible_res.status_code == 200, visible_res.text
+
+    # 4. Second package: cooperative declines proposed edits -> REJECTED
+    pkg2_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(farmer.id, title="Second Package"),
+    )
+    pkg2_id = pkg2_res.json()["id"]
+
+    await async_client.patch(
+        f"/admin/packages/{pkg2_id}/review",
+        headers=admin_hdrs,
+        json={
+            "action": "PROPOSE_EDITS",
+            "note": "Lower share",
+            "changes": build_package_payload(farmer.id, title="Second Package Edited"),
+        },
+    )
+    decline_res = await async_client.patch(
+        f"/packages/{pkg2_id}/review-response",
+        headers=coop_hdrs,
+        json={"accept_edits": False, "note": "Terms do not work for us"},
+    )
+    assert decline_res.status_code == 200
+    assert decline_res.json()["review_status"] == PackageReviewStatus.REJECTED.value
+
+
+@pytest.mark.asyncio
+async def test_wallet_funding_and_investment_accounting(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    await create_user_in_db(
+        db_session, email="admin.fin@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.fin@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    investor = await create_user_in_db(
+        db_session,
+        email="inv.fin@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer = await create_farmer_in_db(db_session, cooperative_id=coop.id)
+
+    admin_hdrs = await login_headers(async_client, "admin.fin@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.fin@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.fin@collabfarm.com")
+
+    # Create and approve a 500,000 NGN package
+    pkg_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(farmer.id, fund_amount=500000.0),
+    )
+    pkg_id = pkg_res.json()["id"]
+    approve_res = await async_client.patch(
+        f"/admin/packages/{pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE", "note": "Looks good"},
+    )
+    assert approve_res.status_code == 200
+
+    # Mock Paystack HTTP calls inside wallet_service
+    real_async_client = httpx.AsyncClient
+
+    init_resp = MagicMock()
+    init_resp.json.return_value = {
+        "status": True,
+        "data": {"authorization_url": "https://checkout.paystack.com/test123"},
+    }
+    verify_resp = MagicMock()
+    verify_resp.json.return_value = {
+        "status": True,
+        "data": {"status": "success", "amount": 60000000},
+    }
+
+    mock_paystack = AsyncMock()
+    mock_paystack.__aenter__.return_value = mock_paystack
+    mock_paystack.__aexit__.return_value = None
+    mock_paystack.post.return_value = init_resp
+    mock_paystack.get.return_value = verify_resp
+
+    with patch.object(wallet_service.httpx, "AsyncClient", return_value=mock_paystack):
+        # 1. Initialize funding of 600,000 NGN
+        fund_res = await async_client.post(
+            "/wallet/fund/initialize",
+            headers=inv_hdrs,
+            json={"amount": 600000.0},
+        )
+        assert fund_res.status_code == 200, fund_res.text
+        reference = fund_res.json()["reference"]
+        assert fund_res.json()["checkout_url"].startswith("https://checkout.paystack.com/")
+
+        # 2. Verify funding -> credits available_balance once
+        verify_res = await async_client.get(
+            f"/wallet/verify/{reference}", headers=inv_hdrs
+        )
+        assert verify_res.status_code == 200, verify_res.text
+
+        # Re-verifying the same reference must be idempotent (no double credit)
+        verify_again = await async_client.get(
+            f"/wallet/verify/{reference}", headers=inv_hdrs
+        )
+        assert verify_again.status_code == 200
+
+    overview_before = await async_client.get("/wallet/overview", headers=inv_hdrs)
+    assert overview_before.status_code == 200
+    assert float(overview_before.json()["available_balance"]) == 600000.0
+    assert float(overview_before.json()["locked_funds"]) == 0.0
+
+    # 3. Attempting to invest below package fund_amount or above balance fails
+    too_low = await async_client.post(
+        f"/investments/{pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 100000.0},
+    )
+    assert too_low.status_code == 400
+
+    too_high = await async_client.post(
+        f"/investments/{pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 700000.0},
+    )
+    assert too_high.status_code == 400
+
+    # 4. Invest 500,000 NGN -> available_balance drops to 100,000, locked_funds -> 500,000
+    invest_res = await async_client.post(
+        f"/investments/{pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 500000.0},
+    )
+    assert invest_res.status_code == 201, invest_res.text
+    investment_id = invest_res.json()["id"]
+
+    overview_after = await async_client.get("/wallet/overview", headers=inv_hdrs)
+    assert float(overview_after.json()["available_balance"]) == 100000.0
+    assert float(overview_after.json()["locked_funds"]) == 500000.0
+
+    # 5. Duplicate active investment in same package is rejected
+    dup_inv = await async_client.post(
+        f"/investments/{pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 500000.0},
+    )
+    assert dup_inv.status_code == 400
+
+    # 6. Transactions ledger and investment progress reflect accounting
+    txs_res = await async_client.get("/wallet/transactions", headers=inv_hdrs)
+    assert txs_res.status_code == 200
+    tx_types = {tx["type"] for tx in txs_res.json()}
+    assert {"Deposit", "Investment"}.issubset(tx_types)
+
+    progress_res = await async_client.get(
+        f"/investments/{investment_id}/progress", headers=inv_hdrs
+    )
+    assert progress_res.status_code == 200
+    progress_body = progress_res.json()
+    assert progress_body["amount_invested"] == 500000.0
+    assert progress_body["expected_profit"] == 75000.0
+    assert progress_body["expected_settlement_amount"] == 575000.0
+
+    # Verify funding notification was stored
+    notifs = (
+        await db_session.execute(
+            select(Notification).where(Notification.recipient_id == investor.id)
+        )
+    ).scalars().all()
+    assert any(n.notification_type == "WALLET_DEPOSIT_COMPLETED" for n in notifs)
+    assert real_async_client is httpx.AsyncClient
+
+
+@pytest.mark.asyncio
+async def test_disbursement_to_settlement_confirmation_and_rejection(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    admin = await create_user_in_db(
+        db_session, email="admin.stl@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.stl@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    investor = await create_user_in_db(
+        db_session,
+        email="inv.stl@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer = await create_farmer_in_db(db_session, cooperative_id=coop.id)
+
+    admin_hdrs = await login_headers(async_client, "admin.stl@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.stl@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.stl@collabfarm.com")
+
+    # 1. Cooperative creates package -> auto-generates PENDING disbursement; admin approves
+    pkg_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(farmer.id, fund_amount=500000.0),
+    )
+    pkg_id = uuid.UUID(pkg_res.json()["id"])
+    await async_client.patch(
+        f"/admin/packages/{pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+
+    # Seed investor wallet directly via Paystack verify shortcut or DB + invest
+    from app.models.wallet_model import Wallet
+
+    db_session.add(
+        Wallet(
+            user_id=investor.id,
+            available_balance=500000.0,
+            locked_funds=0.0,
+            actively_distributed=0.0,
+        )
+    )
+    await db_session.commit()
+
+    inv_res = await async_client.post(
+        f"/investments/{pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 500000.0},
+    )
+    assert inv_res.status_code == 201, inv_res.text
+
+    # Fetch auto-created PENDING disbursement
+    disbursement = (
+        await db_session.execute(
+            select(Disbursement).where(Disbursement.package_id == pkg_id)
+        )
+    ).scalar_one()
+    assert disbursement.status == DisbursementStatus.PENDING
+
+    # 2. Cooperative cannot update disbursement status (403)
+    coop_disb = await async_client.patch(
+        f"/disbursements/{disbursement.id}/status",
+        headers=coop_hdrs,
+        json={"status": "DISBURSED", "notes": "Unauthorized attempt"},
+    )
+    assert coop_disb.status_code == 403
+
+    # 3. Admin marks disbursement DISBURSED -> auto-creates ONGOING Settlement
+    admin_disb = await async_client.patch(
+        f"/disbursements/{disbursement.id}/status",
+        headers=admin_hdrs,
+        json={"status": "DISBURSED", "notes": "Tranche released via bank transfer"},
+    )
+    assert admin_disb.status_code == 200, admin_disb.text
+    assert admin_disb.json()["new_status"] == "DISBURSED"
+
+    # Disbursement metrics reflect real SQL figures
+    metrics_res = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
+    assert metrics_res.status_code == 200
+    assert metrics_res.json()["total_disbursed"] == 500000.0
+    assert metrics_res.json()["this_month_amount"] == 500000.0
+    assert metrics_res.json()["total_disbursed_growth_pct"] == 100.0
+    assert metrics_res.json()["this_month_growth_pct"] == 100.0
+
+    settlement = (
+        await db_session.execute(
+            select(Settlement).where(Settlement.disbursement_id == disbursement.id)
+        )
+    ).scalar_one()
+    assert settlement.status == SettlementStatus.ONGOING
+
+    # 4. Admin cannot confirm receipt before cooperative reports return (409)
+    premature_confirm = await async_client.patch(
+        f"/settlements/{settlement.id}/confirm-receipt",
+        headers=admin_hdrs,
+        json={"received": True, "note": "Too early"},
+    )
+    assert premature_confirm.status_code == 409
+
+    # 5. Cooperative reports returned funds -> REVIEWING
+    report_res = await async_client.patch(
+        f"/settlements/{settlement.id}/return",
+        headers=coop_hdrs,
+        json={"note": "Harvest proceeds remitted via NIP ref #9941"},
+    )
+    assert report_res.status_code == 200, report_res.text
+    assert report_res.json()["new_status"] == "REVIEWING"
+
+    # 6. Admin rejects receipt first (e.g., bank credit pending) -> REJECTED
+    reject_res = await async_client.patch(
+        f"/settlements/{settlement.id}/confirm-receipt",
+        headers=admin_hdrs,
+        json={"received": False, "note": "Credit not yet reflected in bank statement"},
+    )
+    assert reject_res.status_code == 200
+    assert reject_res.json()["new_status"] == "REJECTED"
+
+    # 7. Cooperative re-reports return -> REVIEWING, then Admin confirms -> SETTLED
+    re_report = await async_client.patch(
+        f"/settlements/{settlement.id}/return",
+        headers=coop_hdrs,
+        json={"note": "Re-submitted with bank receipt"},
+    )
+    assert re_report.status_code == 200
+    assert re_report.json()["new_status"] == "REVIEWING"
+
+    confirm_res = await async_client.patch(
+        f"/settlements/{settlement.id}/confirm-receipt",
+        headers=admin_hdrs,
+        json={"received": True, "note": "Funds verified in settlement account"},
+    )
+    assert confirm_res.status_code == 200, confirm_res.text
+    assert confirm_res.json()["new_status"] == "SETTLED"
+
+    # Verify settlement detail & notifications persisted cleanly
+    detail_res = await async_client.get(
+        f"/settlements/{settlement.id}", headers=admin_hdrs
+    )
+    assert detail_res.status_code == 200, detail_res.text
+    assert detail_res.json()["status"] == "SETTLED"
+    assert detail_res.json()["date_settled"] is not None
+
+    all_notifs = (await db_session.execute(select(Notification))).scalars().all()
+    notif_types = {n.notification_type for n in all_notifs}
+    assert {
+        "DISBURSEMENT_STATUS",
+        "SETTLEMENT_RETURN_REPORTED",
+        "SETTLEMENT_RECEIPT_REVIEWED",
+    }.issubset(notif_types)
+    assert admin.id is not None

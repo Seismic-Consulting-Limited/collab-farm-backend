@@ -25,6 +25,14 @@ from app.utils.funding_plan import calculate_funding_progress
 from app.services.notification_service import add_notification
 
 
+def _calculate_growth_pct(current: float, previous: float) -> float:
+    if previous > 0:
+        return round(((current - previous) / previous) * 100.0, 2)
+    if current > 0:
+        return 100.0
+    return 0.0
+
+
 def _get_user_display_name(user: Optional[User]) -> str:
     if not user:
         return "System Automated"
@@ -117,16 +125,41 @@ class DisbursementService:
     async def get_metrics(self, cooperative_id: uuid.UUID) -> DisbursementMetricsResponse:
         now = datetime.now(timezone.utc)
         first_day_this_month = now.replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0)
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+        if first_day_this_month.month == 1:
+            first_day_last_month = first_day_this_month.replace(
+                year=first_day_this_month.year - 1, month=12
+            )
+        else:
+            first_day_last_month = first_day_this_month.replace(
+                month=first_day_this_month.month - 1
+            )
 
-        # 1. Total Disbursed
+        released_statuses = (
+            DisbursementStatus.DISBURSED,
+            DisbursementStatus.COMPLETED,
+        )
+
+        # 1. Total Disbursed (all-time) & cumulative disbursed prior to this month
         total_query = select(
             func.coalesce(func.sum(Disbursement.amount), 0.0)
         ).where(
             Disbursement.cooperative_id == cooperative_id,
-            Disbursement.status == DisbursementStatus.DISBURSED,
+            Disbursement.status.in_(released_statuses),
         )
-        total_disbursed = (await self.session.execute(total_query)).scalar_one()
+        total_disbursed = float((await self.session.execute(total_query)).scalar_one())
+
+        prior_total_query = select(
+            func.coalesce(func.sum(Disbursement.amount), 0.0)
+        ).where(
+            Disbursement.cooperative_id == cooperative_id,
+            Disbursement.status.in_(released_statuses),
+            Disbursement.disbursement_date < first_day_this_month,
+        )
+        prior_total_disbursed = float(
+            (await self.session.execute(prior_total_query)).scalar_one()
+        )
 
         # 2. Pending Disbursements
         pending_query = select(
@@ -137,31 +170,49 @@ class DisbursementService:
             Disbursement.status == DisbursementStatus.PENDING,
         )
         pending_res = (await self.session.execute(pending_query)).one()
-        pending_amount, pending_count = pending_res[0], pending_res[1]
+        pending_amount, pending_count = float(pending_res[0]), int(pending_res[1])
 
-        # 3. This Month Total
+        # 3. This Month & Last Month Disbursed Totals
         this_month_query = select(
             func.coalesce(func.sum(Disbursement.amount), 0.0)
         ).where(
             Disbursement.cooperative_id == cooperative_id,
-            Disbursement.created_at >= first_day_this_month,
-            Disbursement.status == DisbursementStatus.DISBURSED,
+            Disbursement.disbursement_date >= first_day_this_month,
+            Disbursement.status.in_(released_statuses),
         )
-        this_month_amount = (await self.session.execute(this_month_query)).scalar_one()
+        this_month_amount = float(
+            (await self.session.execute(this_month_query)).scalar_one()
+        )
+
+        last_month_query = select(
+            func.coalesce(func.sum(Disbursement.amount), 0.0)
+        ).where(
+            Disbursement.cooperative_id == cooperative_id,
+            Disbursement.disbursement_date >= first_day_last_month,
+            Disbursement.disbursement_date < first_day_this_month,
+            Disbursement.status.in_(released_statuses),
+        )
+        last_month_amount = float(
+            (await self.session.execute(last_month_query)).scalar_one()
+        )
 
         # 4. Total Disbursements Count
         total_count_query = select(func.count(Disbursement.id)).where(
             Disbursement.cooperative_id == cooperative_id
         )
-        total_count = (await self.session.execute(total_count_query)).scalar_one()
+        total_count = int((await self.session.execute(total_count_query)).scalar_one())
 
         return DisbursementMetricsResponse(
-            total_disbursed=float(total_disbursed),
-            total_disbursed_growth_pct=12.0,
-            pending_disbursement_amount=float(pending_amount),
+            total_disbursed=total_disbursed,
+            total_disbursed_growth_pct=_calculate_growth_pct(
+                total_disbursed, prior_total_disbursed
+            ),
+            pending_disbursement_amount=pending_amount,
             pending_disbursement_count=pending_count,
-            this_month_amount=float(this_month_amount),
-            this_month_growth_pct=18.0,
+            this_month_amount=this_month_amount,
+            this_month_growth_pct=_calculate_growth_pct(
+                this_month_amount, last_month_amount
+            ),
             total_disbursements_count=total_count,
         )
 

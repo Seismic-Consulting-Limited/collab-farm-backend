@@ -38,8 +38,8 @@ class PackageCategory(str, Enum):
 class PackageStatus(str, Enum):
     PENDING = "PENDING"
     ACTIVE = "ACTIVE"
-    DISBURSED = "REPAID"
-    COMPLETED = "OVERDUE"
+    DISBURSED = "DISBURSED"
+    COMPLETED = "COMPLETED"
 
 
 class PackageReviewStatus(str, Enum):
@@ -61,8 +61,8 @@ class PackageCurrentStatus(str, Enum):
 class FarmerPackageStatus(str, Enum):
     PENDING = "PENDING"
     ACTIVE = "ACTIVE"
-    DISBURSED = "REPAID"
-    COMPLETED = "OVERDUE"
+    DISBURSED = "DISBURSED"
+    COMPLETED = "COMPLETED"
 
 
 class Package(Base, TimestampMixin):
@@ -187,6 +187,8 @@ class PackageFarmer(Base, TimestampMixin):
     
     @property
     def cooperative_name(self) -> Optional[str]:
-        if self.cooperative and self.cooperative.cooperative_profile:
-            return self.cooperative.cooperative_profile.cooperative_name
+        package = getattr(self, "package", None)
+        cooperative = getattr(package, "cooperative", None)
+        if cooperative and cooperative.cooperative_profile:
+            return cooperative.cooperative_profile.cooperative_name
         return None
