@@ -1,4 +1,6 @@
 from contextlib import asynccontextmanager
+import os
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -42,6 +44,10 @@ from app.routers.admin_investor_route import router as admin_investor_router
 from app.routers.admin_cooperative_route import router as admin_cooperative_router
 from app.routers.admin_package_route import router as admin_package_router
 
+load_dotenv()
+
+DEBUG = os.getenv("DEBUG", "false").strip().lower() in {"1", "true", "yes"}
+
 limiter = Limiter(
     key_func=get_remote_address
 )
@@ -54,7 +60,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="CollabFarm",
-    debug=True,
+    debug=DEBUG,
     lifespan=lifespan,
 )
 
@@ -74,8 +80,20 @@ origins = [
     "http://localhost:5174",
     "https://collabfarm-investors.vercel.app",
     "https://collabfarm-cooperative.vercel.app",
-    "*"
+    "https://collab-farm-zeta.vercel.app",
 ]
+
+extra_origins = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("CORS_ORIGINS", "").split(",")
+    if origin.strip() and origin.strip() != "*"
+]
+frontend_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+if frontend_url and frontend_url != "*":
+    extra_origins.append(frontend_url)
+for origin in extra_origins:
+    if origin not in origins:
+        origins.append(origin)
 
 app.add_middleware(
     CORSMiddleware,

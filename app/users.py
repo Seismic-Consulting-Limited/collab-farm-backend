@@ -22,8 +22,8 @@ load_dotenv()
 SECRET = os.getenv("SECRET", "SUPER_SECRET_KEY")
 
 google_oauth_client = GoogleOAuth2(
-    os.getenv("GOOGLE_OAUTH_CLIENT_ID", ""),
-    os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", ""),
+    os.getenv("GOOGLE_OAUTH_CLIENT_ID") or os.getenv("GOOGLE_CLIENT_ID", ""),
+    os.getenv("GOOGLE_OAUTH_CLIENT_SECRET") or os.getenv("GOOGLE_CLIENT_SECRET", ""),
 )
 
 password_hash = PasswordHash.recommended()

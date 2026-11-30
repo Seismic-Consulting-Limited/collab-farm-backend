@@ -14,7 +14,7 @@ from app.schemas.disbursement_schema import (
     DisbursementStatusUpdateSchema,
 )
 from app.services.disbursement_service import DisbursementService
-from app.users import current_active_user
+from app.users import current_active_user, current_admin_user
 
 router = APIRouter(prefix="/disbursements", tags=["Disbursements Management"])
 
@@ -95,7 +95,7 @@ async def get_disbursement_detail(
 async def update_disbursement_status(
     disbursement_id: uuid.UUID,
     payload: DisbursementStatusUpdateSchema,
-    user: User = Depends(current_active_user),
+    user: User = Depends(current_admin_user),
     session: AsyncSession = Depends(get_async_session),
 ):
 
