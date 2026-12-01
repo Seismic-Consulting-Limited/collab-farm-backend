@@ -42,6 +42,7 @@ from app.db import get_async_session
 from app.models.base import Base
 from app.models.farmer_model import Farmer, FarmerVerificationStatus, Gender
 from app.models.package_model import PackageCategory, PackageType
+from app.models.profile_model import CooperativeProfile
 from app.models.user_model import User, UserRole, VerificationStatus
 from app.routers import auth_route
 from app.schemas.farmer_schema import FarmingCategory
@@ -74,9 +75,14 @@ def sent_emails():
     return []
 
 
+@pytest.fixture()
+def paystack_payouts():
+    return []
+
+
 @pytest_asyncio.fixture()
 async def async_client(
-    db_session: AsyncSession, sent_emails: list
+    db_session: AsyncSession, sent_emails: list, paystack_payouts: list
 ) -> AsyncGenerator[httpx.AsyncClient, None]:
     """FastAPI AsyncClient backed by the isolated in-memory DB with external I/O mocked."""
     session_factory = async_sessionmaker(
@@ -110,6 +116,30 @@ async def async_client(
             "public_id": f"{folder_path}/{uuid.uuid4().hex[:8]}",
         }
 
+    async def _fake_resolve_account(account_number: str, bank_code: str) -> dict:
+        return {
+            "account_number": account_number,
+            "account_name": f"VERIFIED ACCT {account_number}",
+            "bank_code": bank_code,
+        }
+
+    async def _fake_create_recipient(name: str, account_number: str, bank_code: str) -> str:
+        return f"RCP_{account_number}_{bank_code}"
+
+    async def _fake_initiate_transfer(
+        amount_kobo: int, recipient_code: str, reason: str = ""
+    ) -> dict:
+        code = f"TRF_{uuid.uuid4().hex[:10].upper()}"
+        record = {
+            "amount_kobo": amount_kobo,
+            "recipient_code": recipient_code,
+            "reason": reason,
+            "transfer_code": code,
+            "status": "success",
+        }
+        paystack_payouts.append(record)
+        return record
+
     app_module.app.dependency_overrides[get_async_session] = _override_get_async_session
     prev_auth_limiter = auth_route.limiter.enabled
     prev_app_limiter = app_module.limiter.enabled
@@ -129,6 +159,18 @@ async def async_client(
         patch(
             "app.utils.cloudinary.upload_kyc_document",
             side_effect=_fake_upload_kyc,
+        ),
+        patch(
+            "app.utils.paystack.resolve_account_number",
+            side_effect=_fake_resolve_account,
+        ),
+        patch(
+            "app.utils.paystack.create_transfer_recipient",
+            side_effect=_fake_create_recipient,
+        ),
+        patch(
+            "app.utils.paystack.initiate_paystack_transfer",
+            side_effect=_fake_initiate_transfer,
         ),
     ):
         transport = httpx.ASGITransport(app=app_module.app)
@@ -169,6 +211,36 @@ async def create_user_in_db(
     await session.commit()
     await session.refresh(user)
     return user
+
+
+async def create_cooperative_profile_in_db(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    cooperative_name: str = "Kano Agro Growers Coop",
+    account_number: str = "0123456789",
+    bank_name: str = "Access Bank",
+    account_name: str = "Kano Agro Growers Coop Ltd",
+) -> CooperativeProfile:
+    profile = CooperativeProfile(
+        user_id=user_id,
+        cooperative_name=cooperative_name,
+        year_established=2018,
+        registration_number=f"COOP-{uuid.uuid4().hex[:6].upper()}",
+        phone_number="08033334444",
+        address="22 Zaria Road, Kano",
+        lga="Tarauni",
+        state="Kano",
+        registration_certificate_file="https://res.cloudinary.com/demo/cert.pdf",
+        proof_of_address_file="https://res.cloudinary.com/demo/poa.pdf",
+        account_number=account_number,
+        bank_name=bank_name,
+        account_name=account_name,
+    )
+    session.add(profile)
+    await session.commit()
+    await session.refresh(profile)
+    return profile
 
 
 async def login_headers(

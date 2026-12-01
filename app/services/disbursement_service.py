@@ -19,6 +19,10 @@ from app.models.package_model import Package, PackageReviewStatus
 from app.models.cooperative_investment_model import Investment
 from app.models.user_model import User, UserRole
 from app.schemas.disbursement_schema import (
+    AdminDisbursementWalletOverview,
+    AdminMilestonePayoutPreview,
+    AdminWalletTransactionRead,
+    CooperativePayoutDetails,
     DisbursementMetricsResponse,
     DisbursementDetailResponse,
     DisbursementListItemResponse,
@@ -35,6 +39,7 @@ from app.schemas.disbursement_schema import (
 )
 from app.utils.cloudinary import upload_kyc_document
 from app.utils.funding_plan import build_funding_plan, calculate_funding_progress
+from app.utils.paystack import execute_paystack_payout, resolve_bank_code
 from app.services.notification_service import add_notification
 
 
@@ -304,6 +309,326 @@ class DisbursementService:
             )
 
     @staticmethod
+    def _build_payout_details(
+        cooperative: Optional[User],
+        *,
+        tranche_number: int,
+        tranche_name: str,
+        tranche_amount: float,
+        is_approved: bool,
+        is_disbursed: bool,
+    ) -> CooperativePayoutDetails:
+        profile = getattr(cooperative, "cooperative_profile", None) if cooperative else None
+        account_number = getattr(profile, "account_number", None) if profile else None
+        bank_name = getattr(profile, "bank_name", None) if profile else None
+        account_name = getattr(profile, "account_name", None) if profile else None
+        bank_code = resolve_bank_code(bank_name)
+        ready = bool(
+            is_approved
+            and not is_disbursed
+            and account_number
+            and bank_name
+            and bank_code
+            and tranche_amount > 0
+        )
+        return CooperativePayoutDetails(
+            cooperative_name=_get_cooperative_display_name(cooperative),
+            account_number=account_number,
+            bank_name=bank_name,
+            bank_code=bank_code,
+            account_name=account_name,
+            tranche_number=tranche_number,
+            tranche_name=tranche_name,
+            tranche_amount=round(float(tranche_amount), 2),
+            ready_for_payout=ready,
+        )
+
+    @staticmethod
+    def _resolve_payout_account_or_raise(
+        cooperative: Optional[User], bank_code_override: Optional[str] = None
+    ) -> dict[str, str]:
+        profile = getattr(cooperative, "cooperative_profile", None) if cooperative else None
+        account_number = (getattr(profile, "account_number", None) or "").strip()
+        bank_name = (getattr(profile, "bank_name", None) or "").strip()
+        account_name = (getattr(profile, "account_name", None) or "").strip()
+        if not account_number or not bank_name:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Cooperative onboarding bank details are incomplete. "
+                    "Account number and bank name are required for Paystack disbursement."
+                ),
+            )
+        bank_code = (bank_code_override or "").strip() or resolve_bank_code(bank_name)
+        if not bank_code:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Could not resolve Paystack bank code for cooperative bank "
+                    f"'{bank_name}'. Provide a valid bank_code."
+                ),
+            )
+        return {
+            "account_number": account_number,
+            "bank_name": bank_name,
+            "bank_code": bank_code,
+            "account_name": account_name or _get_cooperative_display_name(cooperative) or "Cooperative",
+        }
+
+    async def _get_wallet_balances(self) -> dict[str, float]:
+        total_funded = float(
+            (
+                await self.session.execute(
+                    select(func.coalesce(func.sum(Investment.amount), 0.0))
+                )
+            ).scalar_one()
+        )
+        total_disbursed = float(
+            (
+                await self.session.execute(
+                    select(func.coalesce(func.sum(Disbursement.amount), 0.0)).where(
+                        Disbursement.status.in_(
+                            (DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED)
+                        )
+                    )
+                )
+            ).scalar_one()
+        )
+        pending_disbursements = float(
+            (
+                await self.session.execute(
+                    select(func.coalesce(func.sum(Disbursement.amount), 0.0)).where(
+                        Disbursement.status.in_(
+                            (DisbursementStatus.PENDING, DisbursementStatus.REVIEWING)
+                        )
+                    )
+                )
+            ).scalar_one()
+        )
+        available_balance = round(max(total_funded - total_disbursed, 0.0), 2)
+        return {
+            "total_funded": round(total_funded, 2),
+            "total_disbursed": round(total_disbursed, 2),
+            "pending_disbursements": round(pending_disbursements, 2),
+            "available_balance": available_balance,
+        }
+
+    async def _get_package_funded_balance(self, package_id: uuid.UUID) -> float:
+        pkg_invested = float(
+            (
+                await self.session.execute(
+                    select(func.coalesce(func.sum(Investment.amount), 0.0)).where(
+                        Investment.package_id == package_id
+                    )
+                )
+            ).scalar_one()
+        )
+        pkg_disbursed = float(
+            (
+                await self.session.execute(
+                    select(func.coalesce(func.sum(Disbursement.amount), 0.0)).where(
+                        Disbursement.package_id == package_id,
+                        Disbursement.status.in_(
+                            (DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED)
+                        ),
+                    )
+                )
+            ).scalar_one()
+        )
+        return round(max(pkg_invested - pkg_disbursed, 0.0), 2)
+
+    async def get_admin_wallet_overview(self) -> AdminDisbursementWalletOverview:
+        balances = await self._get_wallet_balances()
+        ready_res = (
+            await self.session.execute(
+                select(
+                    func.count(DisbursementMilestone.id),
+                    func.coalesce(func.sum(DisbursementMilestone.tranche_amount), 0.0),
+                ).where(
+                    DisbursementMilestone.status == MilestoneStatus.APPROVED,
+                    DisbursementMilestone.disbursed_at.is_(None),
+                )
+            )
+        ).one()
+        pending_ms_count = int(
+            (
+                await self.session.execute(
+                    select(func.count(DisbursementMilestone.id)).where(
+                        DisbursementMilestone.status == MilestoneStatus.PENDING
+                    )
+                )
+            ).scalar_one()
+        )
+        return AdminDisbursementWalletOverview(
+            available_balance=balances["available_balance"],
+            total_funded=balances["total_funded"],
+            total_disbursed=balances["total_disbursed"],
+            pending_disbursements=balances["pending_disbursements"],
+            approved_milestones_ready_count=int(ready_res[0] or 0),
+            approved_milestones_ready_amount=round(float(ready_res[1] or 0.0), 2),
+            pending_milestones_count=pending_ms_count,
+        )
+
+    async def get_admin_wallet_transactions(
+        self,
+        *,
+        tx_type: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> List[AdminWalletTransactionRead]:
+        tx_filter = (tx_type or "").strip().lower()
+        entries: List[AdminWalletTransactionRead] = []
+
+        if not tx_filter or tx_filter == "investment":
+            investments = (
+                await self.session.execute(
+                    select(Investment)
+                    .options(
+                        selectinload(Investment.investor),
+                        selectinload(Investment.package),
+                    )
+                    .order_by(Investment.created_at.desc())
+                )
+            ).scalars().all()
+            for inv in investments:
+                pkg = inv.package
+                entries.append(
+                    AdminWalletTransactionRead(
+                        id=inv.id,
+                        reference=inv.transaction_reference or f"INV-{str(inv.id)[:8].upper()}",
+                        amount=round(float(inv.amount or 0.0), 2),
+                        direction="credit",
+                        type="Investment",
+                        status=str(getattr(inv.status, "value", inv.status)).title(),
+                        description=(
+                            f"Investor funding for '{pkg.title if pkg else 'Package'}'"
+                        ),
+                        package_id=inv.package_id,
+                        package_title=pkg.title if pkg else "Package",
+                        counterparty_name=_get_user_display_name(inv.investor),
+                        created_at=inv.created_at,
+                    )
+                )
+
+        if not tx_filter or tx_filter == "disbursement":
+            disbursements = (
+                await self.session.execute(
+                    select(Disbursement)
+                    .options(
+                        selectinload(Disbursement.package),
+                        selectinload(Disbursement.cooperative).selectinload(
+                            User.cooperative_profile
+                        ),
+                    )
+                    .where(
+                        Disbursement.status.in_(
+                            (
+                                DisbursementStatus.DISBURSED,
+                                DisbursementStatus.COMPLETED,
+                                DisbursementStatus.FAILED,
+                            )
+                        )
+                    )
+                    .order_by(Disbursement.disbursement_date.desc())
+                )
+            ).scalars().all()
+            for disb in disbursements:
+                pkg = disb.package
+                profile = (
+                    getattr(disb.cooperative, "cooperative_profile", None)
+                    if disb.cooperative
+                    else None
+                )
+                coop_name = _get_cooperative_display_name(disb.cooperative) or "Cooperative"
+                acct_num = getattr(profile, "account_number", None) if profile else None
+                bank_name = getattr(profile, "bank_name", None) if profile else None
+                tranche_label = disb.tranche_name or "Tranche disbursement"
+                entries.append(
+                    AdminWalletTransactionRead(
+                        id=disb.id,
+                        reference=disb.transaction_reference,
+                        amount=round(float(disb.amount or 0.0), 2),
+                        direction="debit",
+                        type="Disbursement",
+                        status=str(getattr(disb.status, "value", disb.status)).title(),
+                        description=(
+                            f"{tranche_label} payout to {coop_name}"
+                            + (f" ({acct_num})" if acct_num else "")
+                        ),
+                        package_id=disb.package_id,
+                        package_title=pkg.title if pkg else "Package",
+                        counterparty_name=coop_name,
+                        account_number=acct_num,
+                        bank_name=bank_name,
+                        tranche_name=disb.tranche_name,
+                        created_at=disb.disbursement_date or disb.created_at,
+                    )
+                )
+
+        def _sort_key(item: AdminWalletTransactionRead) -> float:
+            dt = item.created_at
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+
+        entries.sort(key=_sort_key, reverse=True)
+        return entries[offset : offset + limit]
+
+    async def get_milestone_payout_preview(
+        self, milestone_id: uuid.UUID
+    ) -> AdminMilestonePayoutPreview:
+        milestone = await self._load_milestone(milestone_id)
+        is_approved = milestone.status == MilestoneStatus.APPROVED
+        is_disbursed = milestone.disbursed_at is not None
+        payout_details = self._build_payout_details(
+            milestone.cooperative,
+            tranche_number=milestone.tranche_number,
+            tranche_name=milestone.tranche_name,
+            tranche_amount=float(milestone.tranche_amount),
+            is_approved=is_approved,
+            is_disbursed=is_disbursed,
+        )
+        balances = await self._get_wallet_balances()
+        pkg_balance = await self._get_package_funded_balance(milestone.package_id)
+        has_sufficient = balances["available_balance"] + 0.01 >= float(
+            milestone.tranche_amount
+        )
+
+        blocking_reason: Optional[str] = None
+        if is_disbursed:
+            blocking_reason = "Funds for this milestone tranche have already been disbursed."
+        elif not is_approved:
+            blocking_reason = "Milestone must be approved by an admin before disbursing funds."
+        elif not payout_details.account_number or not payout_details.bank_name:
+            blocking_reason = "Cooperative onboarding bank account details are missing."
+        elif not payout_details.bank_code:
+            blocking_reason = (
+                f"Could not resolve Paystack bank code for '{payout_details.bank_name}'."
+            )
+        elif not has_sufficient:
+            blocking_reason = (
+                f"Insufficient disbursement wallet balance. "
+                f"Available: ₦{balances['available_balance']:,.2f}, "
+                f"Required: ₦{float(milestone.tranche_amount):,.2f}."
+            )
+
+        return AdminMilestonePayoutPreview(
+            milestone_id=milestone.id,
+            package_id=milestone.package_id,
+            package_code=milestone.package.package_code,
+            package_title=milestone.package.title,
+            milestone_status=milestone.status,
+            is_approved=is_approved,
+            is_disbursed=is_disbursed,
+            payout_details=payout_details,
+            wallet_available_balance=balances["available_balance"],
+            package_funded_balance=pkg_balance,
+            has_sufficient_balance=has_sufficient,
+            can_disburse=blocking_reason is None,
+            blocking_reason=blocking_reason,
+        )
+
+    @staticmethod
     def _serialize_milestone(milestone: DisbursementMilestone) -> MilestoneRead:
         package = milestone.package
         plan = build_funding_plan(float(package.fund_amount or 0.0), package.category)
@@ -317,6 +642,16 @@ class DisbursementService:
             for item in (milestone.evidence or [])
             if isinstance(item, dict) and item.get("filename") and item.get("url") is not None
         ]
+        is_approved = milestone.status == MilestoneStatus.APPROVED
+        is_disbursed = milestone.disbursed_at is not None
+        payout_details = DisbursementService._build_payout_details(
+            milestone.cooperative,
+            tranche_number=milestone.tranche_number,
+            tranche_name=milestone.tranche_name,
+            tranche_amount=float(milestone.tranche_amount),
+            is_approved=is_approved,
+            is_disbursed=is_disbursed,
+        )
         return MilestoneRead(
             id=milestone.id,
             package_id=milestone.package_id,
@@ -332,8 +667,8 @@ class DisbursementService:
             description=milestone.description,
             evidence=evidence_items,
             status=milestone.status,
-            is_approved=milestone.status == MilestoneStatus.APPROVED,
-            is_disbursed=milestone.disbursed_at is not None,
+            is_approved=is_approved,
+            is_disbursed=is_disbursed,
             submitted_by_name=(
                 _get_user_display_name(milestone.submitted_by)
                 if milestone.submitted_by
@@ -348,6 +683,7 @@ class DisbursementService:
             reviewed_at=milestone.reviewed_at,
             disbursed_at=milestone.disbursed_at,
             disbursement_ids=[d.id for d in (milestone.disbursements or [])],
+            payout_details=payout_details,
             created_at=milestone.created_at,
             updated_at=milestone.updated_at,
         )
@@ -416,8 +752,36 @@ class DisbursementService:
 
         # Tranche 1 is released automatically without requiring a milestone submission.
         if tranche_number == 1:
+            balances = await self._get_wallet_balances()
+            if balances["available_balance"] + 0.01 < tranche_amount:
+                raise HTTPException(
+                    status_code=http_status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Insufficient disbursement wallet balance. "
+                        f"Available: ₦{balances['available_balance']:,.2f}, "
+                        f"Required: ₦{tranche_amount:,.2f}. "
+                        f"Wallet is funded when investors invest in packages."
+                    ),
+                )
+
+            payout_account = self._resolve_payout_account_or_raise(
+                package.cooperative, bank_code_override=payload.bank_code
+            )
+            payout = await execute_paystack_payout(
+                amount_naira=tranche_amount,
+                account_number=payout_account["account_number"],
+                bank_code=payout_account["bank_code"],
+                reason=f"CollabFarm Disbursement: {tranche_name} - {package.title}",
+            )
+            base_ref = (
+                payout.get("transfer_code")
+                or payout.get("reference")
+                or f"DSB-T1-{uuid.uuid4().hex[:10].upper()}"
+            )
+
             created: List[Disbursement] = []
-            for farmer_id, farmer_share in allocations:
+            for idx, (farmer_id, farmer_share) in enumerate(allocations, start=1):
+                tx_ref = base_ref if len(allocations) == 1 else f"{base_ref}-{idx}"
                 disb = Disbursement(
                     package_id=package.id,
                     cooperative_id=cooperative.id,
@@ -427,7 +791,7 @@ class DisbursementService:
                     tranche_name=tranche_name,
                     amount=farmer_share,
                     disbursement_date=now,
-                    transaction_reference=f"DSB-T1-{uuid.uuid4().hex[:10].upper()}",
+                    transaction_reference=tx_ref,
                     status=DisbursementStatus.DISBURSED,
                     notes=payload.notes or f"Automatic first tranche disbursement ({tranche_name})",
                 )
@@ -446,6 +810,7 @@ class DisbursementService:
                 title="First tranche automatically disbursed",
                 message=(
                     f"{tranche_name} (₦{tranche_amount:,.2f}) was automatically disbursed "
+                    f"via Paystack to {payout_account['account_number']} ({payout_account['bank_name']}) "
                     f"for package '{package.title}'."
                 ),
                 entity_id=created[0].id,
@@ -455,10 +820,11 @@ class DisbursementService:
             await self.session.commit()
             refreshed_package = await self._load_package_for_tranche_ops(package.id)
             updated_progress = self._package_funding_progress(refreshed_package)
+            updated_balances = await self._get_wallet_balances()
 
             return DisbursementRequestResponse(
                 status="success",
-                message=f"First tranche ({tranche_name}) disbursed automatically.",
+                message=f"First tranche ({tranche_name}) disbursed automatically via Paystack.",
                 auto_disbursed=True,
                 package_id=package.id,
                 tranche_number=1,
@@ -467,6 +833,12 @@ class DisbursementService:
                 disbursement_status=DisbursementStatus.DISBURSED,
                 milestone_id=None,
                 disbursement_ids=[d.id for d in created],
+                paystack_reference=base_ref,
+                transfer_status=payout.get("status"),
+                recipient_account_number=payout_account["account_number"],
+                recipient_account_name=payout.get("verified_account_name") or payout_account["account_name"],
+                recipient_bank_name=payout_account["bank_name"],
+                wallet_new_balance=updated_balances["available_balance"],
                 tranches=[
                     DisbursementTrancheSchema(**t) for t in updated_progress["tranches"]
                 ],
@@ -772,7 +1144,8 @@ class DisbursementService:
         milestone: DisbursementMilestone,
         admin: User,
         notes: Optional[str] = None,
-    ) -> Tuple[List[Disbursement], float]:
+        bank_code_override: Optional[str] = None,
+    ) -> Tuple[List[Disbursement], float, dict]:
         if milestone.status != MilestoneStatus.APPROVED:
             raise HTTPException(
                 status_code=http_status.HTTP_400_BAD_REQUEST,
@@ -804,7 +1177,6 @@ class DisbursementService:
                 ),
             )
 
-        now = datetime.now(timezone.utc)
         existing_rows = (
             await self.session.execute(
                 select(Disbursement).where(
@@ -816,21 +1188,62 @@ class DisbursementService:
             )
         ).scalars().all()
 
+        tranche_amount = (
+            round(sum(float(row.amount or 0.0) for row in existing_rows), 2)
+            if existing_rows
+            else round(
+                float(next_tranche["amount"]) - float(next_tranche["released_amount"]),
+                2,
+            )
+        )
+
+        # Ensure Admin Disbursement Wallet (funded by investor investments) has enough balance
+        balances = await self._get_wallet_balances()
+        if balances["available_balance"] + 0.01 < tranche_amount:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Insufficient disbursement wallet balance. "
+                    f"Available: ₦{balances['available_balance']:,.2f}, "
+                    f"Required: ₦{tranche_amount:,.2f}. "
+                    f"Wallet is funded when investors invest in packages."
+                ),
+            )
+
+        # Resolve cooperative's onboarding bank account & trigger Paystack payout
+        payout_account = self._resolve_payout_account_or_raise(
+            milestone.cooperative or package.cooperative,
+            bank_code_override=bank_code_override,
+        )
+        payout = await execute_paystack_payout(
+            amount_naira=tranche_amount,
+            account_number=payout_account["account_number"],
+            bank_code=payout_account["bank_code"],
+            reason=f"CollabFarm Disbursement: {milestone.tranche_name} - {package.title}",
+        )
+        base_ref = (
+            payout.get("transfer_code")
+            or payout.get("reference")
+            or f"DSB-T{milestone.tranche_number}-{uuid.uuid4().hex[:10].upper()}"
+        )
+
+        now = datetime.now(timezone.utc)
         disbursed_rows: List[Disbursement] = []
         if existing_rows:
-            for row in existing_rows:
+            for idx, row in enumerate(existing_rows, start=1):
                 row.status = DisbursementStatus.DISBURSED
                 row.disbursement_date = now
                 row.recorded_by_id = admin.id
+                row.transaction_reference = (
+                    base_ref if len(existing_rows) == 1 else f"{base_ref}-{idx}"
+                )
                 if notes:
                     row.notes = notes
                 disbursed_rows.append(row)
         else:
-            tranche_amount = round(
-                float(next_tranche["amount"]) - float(next_tranche["released_amount"]), 2
-            )
             allocations = self._allocate_tranche_across_farmers(package, tranche_amount)
-            for farmer_id, farmer_share in allocations:
+            for idx, (farmer_id, farmer_share) in enumerate(allocations, start=1):
+                tx_ref = base_ref if len(allocations) == 1 else f"{base_ref}-{idx}"
                 row = Disbursement(
                     package_id=package.id,
                     cooperative_id=milestone.cooperative_id,
@@ -841,11 +1254,9 @@ class DisbursementService:
                     tranche_name=milestone.tranche_name,
                     amount=farmer_share,
                     disbursement_date=now,
-                    transaction_reference=(
-                        f"DSB-T{milestone.tranche_number}-{uuid.uuid4().hex[:10].upper()}"
-                    ),
+                    transaction_reference=tx_ref,
                     status=DisbursementStatus.DISBURSED,
-                    notes=notes or f"Disbursed after milestone approval ({milestone.tranche_name})",
+                    notes=notes or f"Disbursed via Paystack after milestone approval ({milestone.tranche_name})",
                 )
                 self.session.add(row)
                 disbursed_rows.append(row)
@@ -867,12 +1278,20 @@ class DisbursementService:
             title="Tranche disbursement released",
             message=(
                 f"{milestone.tranche_name} (₦{total_for_tranche:,.2f}) was disbursed "
+                f"via Paystack to {payout_account['account_number']} ({payout_account['bank_name']}) "
                 f"for package '{package.title}'."
             ),
             entity_id=disbursed_rows[0].id,
         )
 
-        return disbursed_rows, total_for_tranche
+        payout_summary = {
+            "paystack_reference": base_ref,
+            "transfer_status": payout.get("status"),
+            "recipient_account_number": payout_account["account_number"],
+            "recipient_account_name": payout.get("verified_account_name") or payout_account["account_name"],
+            "recipient_bank_name": payout_account["bank_name"],
+        }
+        return disbursed_rows, total_for_tranche, payout_summary
 
     async def review_milestone(
         self,
@@ -929,7 +1348,12 @@ class DisbursementService:
         )
 
         if payload.approved and payload.disburse_now:
-            await self._release_milestone_funds(milestone, admin, notes=payload.note)
+            await self._release_milestone_funds(
+                milestone,
+                admin,
+                notes=payload.note,
+                bank_code_override=payload.bank_code,
+            )
 
         await self.session.commit()
         refreshed = await self._load_milestone(milestone.id)
@@ -940,6 +1364,7 @@ class DisbursementService:
         admin: User,
         milestone_id: uuid.UUID,
         notes: Optional[str] = None,
+        bank_code_override: Optional[str] = None,
     ) -> MilestoneDisburseResponse:
         if admin.role != UserRole.ADMIN:
             raise HTTPException(
@@ -947,8 +1372,13 @@ class DisbursementService:
                 detail="Admin privileges required.",
             )
         milestone = await self._load_milestone(milestone_id)
-        disbursed_rows, total_for_tranche = await self._release_milestone_funds(
-            milestone, admin, notes=notes
+        disbursed_rows, total_for_tranche, payout_summary = (
+            await self._release_milestone_funds(
+                milestone,
+                admin,
+                notes=notes,
+                bank_code_override=bank_code_override,
+            )
         )
         await self.session.commit()
 
@@ -957,16 +1387,25 @@ class DisbursementService:
             milestone.package_id
         )
         updated_progress = self._package_funding_progress(refreshed_package)
+        updated_balances = await self._get_wallet_balances()
 
         return MilestoneDisburseResponse(
             status="success",
             message=(
                 f"Disbursed {milestone.tranche_name} "
-                f"(₦{total_for_tranche:,.2f}) successfully."
+                f"(₦{total_for_tranche:,.2f}) via Paystack to "
+                f"{payout_summary['recipient_account_number']} "
+                f"({payout_summary['recipient_bank_name']})."
             ),
             milestone=self._serialize_milestone(refreshed_milestone),
             disbursement_ids=[row.id for row in disbursed_rows],
             total_disbursed_for_tranche=total_for_tranche,
+            paystack_reference=payout_summary["paystack_reference"],
+            transfer_status=payout_summary["transfer_status"],
+            recipient_account_number=payout_summary["recipient_account_number"],
+            recipient_account_name=payout_summary["recipient_account_name"],
+            recipient_bank_name=payout_summary["recipient_bank_name"],
+            wallet_new_balance=updated_balances["available_balance"],
             tranches=[
                 DisbursementTrancheSchema(**t) for t in updated_progress["tranches"]
             ],

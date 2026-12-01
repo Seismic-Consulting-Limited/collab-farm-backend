@@ -106,6 +106,11 @@ class MilestoneEvidenceItem(BaseModel):
 class DisbursementRequestSchema(BaseModel):
     package_id: uuid.UUID
     notes: Optional[str] = Field(default=None, max_length=2000)
+    bank_code: Optional[str] = Field(
+        default=None,
+        max_length=20,
+        description="Optional Paystack bank code override if bank_name is non-standard",
+    )
 
 
 class DisbursementRequestResponse(BaseModel):
@@ -119,13 +124,32 @@ class DisbursementRequestResponse(BaseModel):
     disbursement_status: DisbursementStatus
     milestone_id: Optional[uuid.UUID] = None
     disbursement_ids: List[uuid.UUID] = Field(default_factory=list)
+    paystack_reference: Optional[str] = None
+    transfer_status: Optional[str] = None
+    recipient_account_number: Optional[str] = None
+    recipient_account_name: Optional[str] = None
+    recipient_bank_name: Optional[str] = None
+    wallet_new_balance: Optional[float] = None
     tranches: List[DisbursementTrancheSchema] = Field(default_factory=list)
+
+
+class CooperativePayoutDetails(BaseModel):
+    cooperative_name: Optional[str] = None
+    account_number: Optional[str] = None
+    bank_name: Optional[str] = None
+    bank_code: Optional[str] = None
+    account_name: Optional[str] = None
+    tranche_number: int
+    tranche_name: str
+    tranche_amount: float
+    ready_for_payout: bool = False
 
 
 class MilestoneReviewSchema(BaseModel):
     approved: bool
     note: Optional[str] = Field(default=None, max_length=2000)
     disburse_now: bool = False
+    bank_code: Optional[str] = Field(default=None, max_length=20)
 
     @model_validator(mode="after")
     def validate_review_payload(self):
@@ -138,6 +162,11 @@ class MilestoneReviewSchema(BaseModel):
 
 class MilestoneDisburseSchema(BaseModel):
     notes: Optional[str] = Field(default=None, max_length=2000)
+    bank_code: Optional[str] = Field(
+        default=None,
+        max_length=20,
+        description="Optional Paystack bank code override if cooperative bank_name is non-standard",
+    )
 
 
 class MilestoneRead(BaseModel):
@@ -163,6 +192,7 @@ class MilestoneRead(BaseModel):
     reviewed_at: Optional[datetime] = None
     disbursed_at: Optional[datetime] = None
     disbursement_ids: List[uuid.UUID] = Field(default_factory=list)
+    payout_details: Optional[CooperativePayoutDetails] = None
     created_at: datetime
     updated_at: datetime
 
@@ -183,4 +213,53 @@ class MilestoneDisburseResponse(BaseModel):
     milestone: MilestoneRead
     disbursement_ids: List[uuid.UUID] = Field(default_factory=list)
     total_disbursed_for_tranche: float
+    paystack_reference: Optional[str] = None
+    transfer_status: Optional[str] = None
+    recipient_account_number: Optional[str] = None
+    recipient_account_name: Optional[str] = None
+    recipient_bank_name: Optional[str] = None
+    wallet_new_balance: Optional[float] = None
     tranches: List[DisbursementTrancheSchema] = Field(default_factory=list)
+
+
+class AdminDisbursementWalletOverview(BaseModel):
+    available_balance: float
+    total_funded: float
+    total_disbursed: float
+    pending_disbursements: float
+    approved_milestones_ready_count: int
+    approved_milestones_ready_amount: float
+    pending_milestones_count: int
+
+
+class AdminWalletTransactionRead(BaseModel):
+    id: uuid.UUID
+    reference: str
+    amount: float
+    direction: str  # "credit" (investor investment) | "debit" (cooperative disbursement)
+    type: str  # "Investment" | "Disbursement"
+    status: str
+    description: str
+    package_id: uuid.UUID
+    package_title: str
+    counterparty_name: str
+    account_number: Optional[str] = None
+    bank_name: Optional[str] = None
+    tranche_name: Optional[str] = None
+    created_at: datetime
+
+
+class AdminMilestonePayoutPreview(BaseModel):
+    milestone_id: uuid.UUID
+    package_id: uuid.UUID
+    package_code: str
+    package_title: str
+    milestone_status: MilestoneStatus
+    is_approved: bool
+    is_disbursed: bool
+    payout_details: CooperativePayoutDetails
+    wallet_available_balance: float
+    package_funded_balance: float
+    has_sufficient_balance: bool
+    can_disburse: bool
+    blocking_reason: Optional[str] = None

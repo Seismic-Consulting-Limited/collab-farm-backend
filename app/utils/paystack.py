@@ -1,9 +1,46 @@
+import json
 import os
-from typing import Dict
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict, Optional
 import httpx
 from fastapi import HTTPException, status
 
 PAYSTACK_BASE_URL = "https://api.paystack.co"
+BANKS_FILE_PATH = Path(__file__).resolve().parent.parent / "banks.json"
+
+
+@lru_cache(maxsize=1)
+def load_supported_banks() -> list[dict]:
+    """Load the static Nigerian bank name -> Paystack bank code mapping."""
+    if not BANKS_FILE_PATH.exists():
+        return []
+    with BANKS_FILE_PATH.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def resolve_bank_code(bank_name_or_code: Optional[str]) -> Optional[str]:
+    """Resolve a Nigerian bank name (or code) from onboarding into its Paystack bank code."""
+    if not bank_name_or_code or not bank_name_or_code.strip():
+        return None
+    needle = bank_name_or_code.strip().lower()
+    banks = load_supported_banks()
+
+    # 1. Direct match on code or exact name
+    for bank in banks:
+        code = str(bank.get("code", "")).strip()
+        name = str(bank.get("name", "")).strip()
+        if code.lower() == needle or name.lower() == needle:
+            return code
+
+    # 2. Substring / common abbreviation match (e.g. "GTBank", "UBA", "First Bank", "Zenith")
+    for bank in banks:
+        code = str(bank.get("code", "")).strip()
+        name = str(bank.get("name", "")).strip().lower()
+        if needle in name or name in needle:
+            return code
+
+    return None
 
 
 def _get_headers() -> Dict[str, str]:
@@ -92,3 +129,44 @@ async def initiate_paystack_transfer(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=detail
             )
         return res_data["data"]
+
+
+async def execute_paystack_payout(
+    *,
+    amount_naira: float,
+    account_number: str,
+    bank_code: str,
+    reason: str = "CollabFarm Cooperative Disbursement",
+) -> dict:
+    """
+    Execute a full Paystack withdrawal/payout pipeline:
+    1. Resolve NUBAN account number -> verified account name
+    2. Create Paystack transfer recipient
+    3. Initiate NGN bank transfer from Paystack balance
+    """
+    resolved_account = await resolve_account_number(
+        account_number=account_number,
+        bank_code=bank_code,
+    )
+    verified_account_name = resolved_account["account_name"]
+
+    recipient_code = await create_transfer_recipient(
+        name=verified_account_name,
+        account_number=account_number,
+        bank_code=bank_code,
+    )
+
+    amount_kobo = int(round(float(amount_naira) * 100))
+    transfer_data = await initiate_paystack_transfer(
+        amount_kobo=amount_kobo,
+        recipient_code=recipient_code,
+        reason=reason,
+    )
+
+    return {
+        "verified_account_name": verified_account_name,
+        "recipient_code": recipient_code,
+        "transfer_code": transfer_data.get("transfer_code"),
+        "reference": transfer_data.get("reference") or transfer_data.get("transfer_code"),
+        "status": transfer_data.get("status", "pending"),
+    }

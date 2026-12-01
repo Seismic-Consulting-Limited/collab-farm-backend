@@ -44,6 +44,9 @@ from app.routers.admin_investor_route import router as admin_investor_router
 from app.routers.admin_cooperative_route import router as admin_cooperative_router
 from app.routers.admin_package_route import router as admin_package_router
 from app.routers.admin_milestone_route import router as admin_milestone_router
+from app.routers.admin_disbursement_wallet_route import (
+    router as admin_disbursement_wallet_router,
+)
 
 load_dotenv()
 
@@ -138,6 +141,7 @@ app.include_router(admin_investor_router)
 app.include_router(admin_cooperative_router)
 app.include_router(admin_package_router)
 app.include_router(admin_milestone_router)
+app.include_router(admin_disbursement_wallet_router)
 app.include_router(cooperative_investment_router)
 app.include_router(disbursement_router)
 app.include_router(settlement_router)

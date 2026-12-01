@@ -16,6 +16,7 @@ from app.models.wallet_model import Wallet
 from app.services import wallet_service
 from tests.conftest import (
     build_package_payload,
+    create_cooperative_profile_in_db,
     create_farmer_in_db,
     create_user_in_db,
     login_headers,
@@ -918,6 +919,14 @@ async def test_cooperative_tranche_disbursement_and_milestone_approval_lifecycle
         role=UserRole.COOPERATIVE,
         verification_status=VerificationStatus.APPROVED,
     )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop.id,
+        cooperative_name="Kano Rice Coop",
+        account_number="0123456789",
+        bank_name="Access Bank",
+        account_name="Kano Rice Coop Ltd",
+    )
     investor = await create_user_in_db(
         db_session,
         email="inv.ms@collabfarm.com",
@@ -1239,7 +1248,15 @@ async def test_admin_milestone_approval_router_flow(
         last_name="Coop",
         verification_status=VerificationStatus.APPROVED,
     )
-    await create_user_in_db(
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop.id,
+        cooperative_name="Benue Soybeans Coop",
+        account_number="0099887766",
+        bank_name="GTBank",
+        account_name="Benue Soybeans Cooperative",
+    )
+    investor = await create_user_in_db(
         db_session,
         email="inv.msq@collabfarm.com",
         role=UserRole.INVESTOR,
@@ -1253,7 +1270,7 @@ async def test_admin_milestone_approval_router_flow(
     coop_hdrs = await login_headers(async_client, "coop.msq@collabfarm.com")
     inv_hdrs = await login_headers(async_client, "inv.msq@collabfarm.com")
 
-    # Setup approved package and auto-disburse T1
+    # Setup approved package, fund via investor investment, and auto-disburse T1
     pkg_res = await async_client.post(
         "/packages/",
         headers=coop_hdrs,
@@ -1265,12 +1282,28 @@ async def test_admin_milestone_approval_router_flow(
         headers=admin_hdrs,
         json={"action": "APPROVE"},
     )
+    db_session.add(
+        Wallet(
+            user_id=investor.id,
+            available_balance=500000.0,
+            locked_funds=0.0,
+            actively_distributed=0.0,
+        )
+    )
+    await db_session.commit()
+    inv_invest = await async_client.post(
+        f"/investments/{pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 500000.0},
+    )
+    assert inv_invest.status_code == 201, inv_invest.text
+
     t1_res = await async_client.post(
         "/disbursements/request",
         headers=coop_hdrs,
         json={"package_id": pkg_id},
     )
-    assert t1_res.status_code == 201
+    assert t1_res.status_code == 201, t1_res.text
 
     # Cooperative submits Tranche 2 milestone
     ms_res = await async_client.post(
@@ -1380,6 +1413,219 @@ async def test_admin_milestone_approval_router_flow(
     assert disburse_res.json()["total_disbursed_for_tranche"] == 150000.0
     assert disburse_res.json()["tranches"][1]["passed"] is True
     assert disburse_res.json()["tranches"][2]["is_current"] is True
+
+
+@pytest.mark.asyncio
+async def test_admin_disbursement_wallet_and_paystack_payout_flow(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    paystack_payouts: list,
+):
+    await create_user_in_db(
+        db_session, email="admin.wlt@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.wlt@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop.id,
+        cooperative_name="Plateau Potato Coop",
+        account_number="0123456789",
+        bank_name="Access Bank",
+        account_name="Plateau Potato Coop Ltd",
+    )
+    investor = await create_user_in_db(
+        db_session,
+        email="inv.wlt@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Danjuma Pam", nin="44444444444"
+    )
+
+    admin_hdrs = await login_headers(async_client, "admin.wlt@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.wlt@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.wlt@collabfarm.com")
+
+    # 1. Non-admins cannot access admin disbursement wallet (403)
+    assert (
+        await async_client.get("/admin/disbursements/wallet/overview", headers=coop_hdrs)
+    ).status_code == 403
+    assert (
+        await async_client.get("/admin/disbursements/wallet/overview", headers=inv_hdrs)
+    ).status_code == 403
+
+    # 2. Admin wallet starts empty (0 NGN) before any investor invests
+    empty_ov = await async_client.get(
+        "/admin/disbursements/wallet/overview", headers=admin_hdrs
+    )
+    assert empty_ov.status_code == 200, empty_ov.text
+    assert empty_ov.json()["available_balance"] == 0.0
+    assert empty_ov.json()["total_funded"] == 0.0
+    assert empty_ov.json()["total_disbursed"] == 0.0
+
+    # Create & approve 1,000,000 NGN package
+    pkg_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer.id,
+            title="Plateau Potato Package",
+            fund_amount=1000000.0,
+            minimum_funding_target=500000.0,
+            maximum_investment=1000000.0,
+            farmers=[{"farmer_id": str(farmer.id), "allocated_amount": 1000000.0}],
+        ),
+    )
+    pkg_id = pkg_res.json()["id"]
+    await async_client.patch(
+        f"/admin/packages/{pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+
+    # Disbursing T1 before any investor invests is blocked (insufficient admin wallet balance)
+    no_funds_t1 = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id},
+    )
+    assert no_funds_t1.status_code == 400
+    assert "insufficient disbursement wallet balance" in no_funds_t1.json()["detail"].lower()
+
+    # 3. Investor invests 1,000,000 NGN -> funds Admin Disbursement Wallet automatically
+    db_session.add(
+        Wallet(
+            user_id=investor.id,
+            available_balance=1000000.0,
+            locked_funds=0.0,
+            actively_distributed=0.0,
+        )
+    )
+    await db_session.commit()
+    inv_res = await async_client.post(
+        f"/investments/{pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 1000000.0},
+    )
+    assert inv_res.status_code == 201, inv_res.text
+
+    funded_ov = await async_client.get(
+        "/admin/disbursements/wallet/overview", headers=admin_hdrs
+    )
+    assert funded_ov.status_code == 200
+    assert funded_ov.json()["total_funded"] == 1000000.0
+    assert funded_ov.json()["available_balance"] == 1000000.0
+
+    # 4. Cooperative gets Tranche 1 (30% = 300,000 NGN) via Paystack to onboarding account
+    t1_res = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id},
+    )
+    assert t1_res.status_code == 201, t1_res.text
+    assert t1_res.json()["recipient_account_number"] == "0123456789"
+    assert t1_res.json()["recipient_bank_name"] == "Access Bank"
+    assert t1_res.json()["paystack_reference"].startswith("TRF_")
+    assert t1_res.json()["wallet_new_balance"] == 700000.0
+    assert len(paystack_payouts) == 1
+    assert paystack_payouts[0]["amount_kobo"] == 30000000
+    assert paystack_payouts[0]["recipient_code"] == "RCP_0123456789_044"
+
+    # 5. Cooperative submits T2 milestone -> Admin approves -> Payout preview auto-fills onboarding account & T2 amount
+    ms2_res = await async_client.post(
+        "/disbursements/milestones",
+        headers=coop_hdrs,
+        data={
+            "package_id": pkg_id,
+            "title": "T2 Planting Completed",
+            "description": "Land prepared and potato tubers planted across all hectares.",
+        },
+    )
+    assert ms2_res.status_code == 201
+    ms2_id = ms2_res.json()["id"]
+
+    # Payout preview before approval shows can_disburse=False
+    preview_before = await async_client.get(
+        f"/admin/disbursements/wallet/payout-preview/{ms2_id}", headers=admin_hdrs
+    )
+    assert preview_before.status_code == 200, preview_before.text
+    assert preview_before.json()["can_disburse"] is False
+    assert preview_before.json()["payout_details"]["account_number"] == "0123456789"
+    assert preview_before.json()["payout_details"]["bank_name"] == "Access Bank"
+    assert preview_before.json()["payout_details"]["bank_code"] == "044"
+    assert preview_before.json()["payout_details"]["tranche_amount"] == 300000.0
+
+    # Admin approves milestone -> payout_details automatically ready on milestone AND payout-preview
+    approve_ms2 = await async_client.patch(
+        f"/admin/milestones/{ms2_id}/review",
+        headers=admin_hdrs,
+        json={"approved": True, "note": "Verified planting receipts"},
+    )
+    assert approve_ms2.status_code == 200
+    assert approve_ms2.json()["payout_details"]["account_number"] == "0123456789"
+    assert approve_ms2.json()["payout_details"]["bank_code"] == "044"
+    assert approve_ms2.json()["payout_details"]["tranche_amount"] == 300000.0
+    assert approve_ms2.json()["payout_details"]["ready_for_payout"] is True
+
+    preview_ready = await async_client.get(
+        f"/admin/disbursements/wallet/payout-preview/{ms2_id}", headers=admin_hdrs
+    )
+    assert preview_ready.status_code == 200
+    assert preview_ready.json()["can_disburse"] is True
+    assert preview_ready.json()["has_sufficient_balance"] is True
+    assert preview_ready.json()["wallet_available_balance"] == 700000.0
+
+    # Overview counts the approved milestone waiting for payout
+    pre_disb_ov = await async_client.get(
+        "/admin/disbursements/wallet/overview", headers=admin_hdrs
+    )
+    assert pre_disb_ov.json()["approved_milestones_ready_count"] == 1
+    assert pre_disb_ov.json()["approved_milestones_ready_amount"] == 300000.0
+
+    # 6. Admin disburses from Admin Disbursement Wallet -> triggers Paystack withdrawal transfer
+    disb_res = await async_client.post(
+        f"/admin/disbursements/wallet/disburse/{ms2_id}",
+        headers=admin_hdrs,
+        json={"notes": "T2 planting payout"},
+    )
+    assert disb_res.status_code == 200, disb_res.text
+    disb_body = disb_res.json()
+    assert disb_body["total_disbursed_for_tranche"] == 300000.0
+    assert disb_body["paystack_reference"].startswith("TRF_")
+    assert disb_body["transfer_status"] == "success"
+    assert disb_body["recipient_account_number"] == "0123456789"
+    assert disb_body["recipient_bank_name"] == "Access Bank"
+    assert disb_body["wallet_new_balance"] == 400000.0
+    assert len(paystack_payouts) == 2
+    assert paystack_payouts[1]["amount_kobo"] == 30000000
+    assert paystack_payouts[1]["recipient_code"] == "RCP_0123456789_044"
+
+    # 7. Admin Wallet Overview & Transactions reflect inflows and Paystack outflows
+    post_ov = await async_client.get(
+        "/admin/disbursements/wallet/overview", headers=admin_hdrs
+    )
+    assert post_ov.json()["total_funded"] == 1000000.0
+    assert post_ov.json()["total_disbursed"] == 600000.0
+    assert post_ov.json()["available_balance"] == 400000.0
+    assert post_ov.json()["approved_milestones_ready_count"] == 0
+
+    txs_res = await async_client.get(
+        "/admin/disbursements/wallet/transactions", headers=admin_hdrs
+    )
+    assert txs_res.status_code == 200, txs_res.text
+    txs = txs_res.json()
+    assert len(txs) == 3  # 1 investment credit + 2 disbursement debits
+    assert any(t["type"] == "Investment" and t["direction"] == "credit" and t["amount"] == 1000000.0 for t in txs)
+    disb_txs = [t for t in txs if t["type"] == "Disbursement"]
+    assert len(disb_txs) == 2
+    assert all(t["direction"] == "debit" and t["account_number"] == "0123456789" for t in disb_txs)
+
 
 
 

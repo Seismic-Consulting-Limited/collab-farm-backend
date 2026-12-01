@@ -26,6 +26,7 @@ from app.utils.security import (
     verify_reset_token,
 )
 from app.utils.settlement_dates import package_settlement_date
+from app.utils.paystack import resolve_bank_code
 
 
 def _valid_package_payload(**overrides) -> dict:
@@ -237,3 +238,10 @@ class TestModelsAndUtils(unittest.TestCase):
         refresh_tok = create_refresh_token(uid)
         self.assertEqual(decode_refresh_token(refresh_tok), uid)
         self.assertIsNone(decode_refresh_token("not-a-jwt"))
+
+    def test_paystack_bank_code_resolution(self):
+        self.assertEqual(resolve_bank_code("Access Bank"), "044")
+        self.assertEqual(resolve_bank_code("gtbank"), "058")
+        self.assertEqual(resolve_bank_code("Zenith Bank"), "057")
+        self.assertEqual(resolve_bank_code("033"), "033")
+        self.assertIsNone(resolve_bank_code("Unknown Martian Bank"))

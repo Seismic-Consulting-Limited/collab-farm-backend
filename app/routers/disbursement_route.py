@@ -162,6 +162,7 @@ async def disburse_milestone_tranche(
         admin=admin,
         milestone_id=milestone_id,
         notes=payload.notes if payload else None,
+        bank_code_override=payload.bank_code if payload else None,
     )
 
 
