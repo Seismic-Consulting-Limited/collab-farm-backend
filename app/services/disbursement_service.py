@@ -41,6 +41,7 @@ from app.utils.cloudinary import upload_kyc_document
 from app.utils.funding_plan import build_funding_plan, calculate_funding_progress
 from app.utils.paystack import execute_paystack_payout, resolve_bank_code
 from app.services.notification_service import add_notification
+from app.services.audit_log_service import add_audit_log
 
 
 MAX_MILESTONE_EVIDENCE_SIZE = 5 * 1024 * 1024
@@ -1345,6 +1346,15 @@ class DisbursementService:
             entity_type="milestone",
             entity_id=milestone.id,
             link=f"/disbursements/milestones/{milestone.id}",
+        )
+        add_audit_log(
+            self.session,
+            actor=admin,
+            action=f"Milestone {decision}",
+            description=f"{milestone.tranche_name} on '{milestone.package.title}': {decision.title()}",
+            category="Milestone",
+            entity_type="milestone",
+            entity_id=milestone.id,
         )
 
         if payload.approved and payload.disburse_now:

@@ -27,6 +27,7 @@ GUID.process_bind_param = _sqlite_hex_guid_bind
 
 # Ensure all SQLAlchemy models are registered on Base.metadata
 import app.models.complaint_model  # noqa: F401
+import app.models.audit_log_model  # noqa: F401
 import app.models.cooperative_investment_model  # noqa: F401
 import app.models.disbursement_model  # noqa: F401
 import app.models.farmer_model  # noqa: F401

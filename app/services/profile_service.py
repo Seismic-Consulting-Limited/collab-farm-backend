@@ -15,6 +15,7 @@ from app.schemas.profile_schema import (
 from app.models.user_model import InvestorType, User, UserRole, VerificationStatus
 from app.utils.cloudinary import upload_kyc_document
 from app.services.notification_service import add_notification
+from app.services.audit_log_service import add_audit_log
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 import uuid
@@ -124,6 +125,18 @@ class ProfileService:
             entity_id=user.id,
             link="/profile/me",
         )
+        add_audit_log(
+            self.db,
+            actor=admin,
+            action=f"Verification {decision}",
+            description=(
+                f"{user.full_name} (Cooperative): Submitted to "
+                f"{'Verified' if approved else 'Rejected'}"
+            ),
+            category="User verification",
+            entity_type="cooperative",
+            entity_id=user.id,
+        )
         await self.db.commit()
         await self.db.refresh(user)
         profile = await self.get_user_profile(user.id)
@@ -215,6 +228,18 @@ class ProfileService:
             entity_type="investor_profile",
             entity_id=user.id,
             link="/profile/me",
+        )
+        add_audit_log(
+            self.db,
+            actor=admin,
+            action=f"Verification {decision}",
+            description=(
+                f"{user.full_name} (Investor): Submitted to "
+                f"{'Verified' if approved else 'Rejected'}"
+            ),
+            category="User verification",
+            entity_type="investor",
+            entity_id=user.id,
         )
         await self.db.commit()
         await self.db.refresh(user)

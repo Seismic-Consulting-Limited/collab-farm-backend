@@ -25,6 +25,7 @@ from app.models.complaint_model import (
     ComplaintStatus,
 )
 from app.models.notification_model import Notification
+from app.models.audit_log_model import AuditLog
 
 __all__ = [
     "Base",
@@ -51,4 +52,5 @@ __all__ = [
     "ComplaintCategory",
     "ComplaintStatus",
     "Notification",
+    "AuditLog",
 ]

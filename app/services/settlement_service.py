@@ -35,6 +35,7 @@ from app.schemas.settlement_schema import (
     SettlementReceiptReviewSchema,
 )
 from app.services.notification_service import add_notification
+from app.services.audit_log_service import add_audit_log
 
 
 class SettlementService:
@@ -704,6 +705,19 @@ class SettlementService:
                 entity_id=settlement.id,
                 link=f"/settlements/{settlement.id}",
             )
+        add_audit_log(
+            self.session,
+            actor=actor,
+            action=(
+                "Settlement receipt verified"
+                if payload.received
+                else "Settlement receipt rejected"
+            ),
+            description=f"Settlement {settlement.reference} for '{settlement.package.title}'",
+            category="Settlement",
+            entity_type="settlement",
+            entity_id=settlement.id,
+        )
 
         await self.session.commit()
         await self.session.refresh(settlement)

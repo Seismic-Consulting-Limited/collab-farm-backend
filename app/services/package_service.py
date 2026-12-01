@@ -25,6 +25,7 @@ from app.models.user_model import User, UserRole
 from app.utils.settlement_dates import package_settlement_date
 from app.utils.funding_plan import build_funding_plan
 from app.services.notification_service import add_notification
+from app.services.audit_log_service import add_audit_log
 from app.schemas.package_schema import (
     AssignFarmerSchema,
     PackageCreate,
@@ -291,6 +292,15 @@ class PackageService:
             entity_type="package",
             entity_id=package.id,
             link=f"/packages/{package.id}",
+        )
+        add_audit_log(
+            self.db,
+            actor=user,
+            action=notification_title,
+            description=f"{package.title}: {payload.action.value.replace('_', ' ').title()}",
+            category="Package",
+            entity_type="package",
+            entity_id=package.id,
         )
 
         await self.db.commit()

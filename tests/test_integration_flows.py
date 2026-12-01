@@ -1707,5 +1707,237 @@ async def test_admin_disbursement_wallet_and_paystack_payout_flow(
     assert all(t["direction"] == "debit" and t["account_number"] == "0123456789" for t in disb_txs)
 
 
+@pytest.mark.asyncio
+async def test_admin_dashboard_endpoints_end_to_end(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    from app.models.complaint_model import Complaint, ComplaintCategory, ComplaintStatus
+    from app.models.farmer_model import FarmerVerificationStatus
+
+    await create_user_in_db(
+        db_session,
+        email="admin.dash@collabfarm.com",
+        role=UserRole.ADMIN,
+        first_name="Admin",
+        last_name="Root",
+    )
+    coop_approved = await create_user_in_db(
+        db_session,
+        email="coop.ok@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop_approved.id,
+        cooperative_name="Kaduna Verified Coop",
+        account_number="0123456789",
+        bank_name="Access Bank",
+    )
+    await create_user_in_db(
+        db_session,
+        email="coop.pending@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.PENDING,
+    )
+    inv_approved = await create_user_in_db(
+        db_session,
+        email="inv.ok@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_user_in_db(
+        db_session,
+        email="inv.pending@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.PENDING,
+    )
+
+    farmer_approved = await create_farmer_in_db(
+        db_session, cooperative_id=coop_approved.id, full_name="Ibrahim Approved", nin="55555555551"
+    )
+    farmer_pending = await create_farmer_in_db(
+        db_session, cooperative_id=coop_approved.id, full_name="Aisha Pending", nin="55555555552"
+    )
+    farmer_pending.verification_status = FarmerVerificationStatus.PENDING
+    await db_session.commit()
+
+    admin_hdrs = await login_headers(async_client, "admin.dash@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.ok@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.ok@collabfarm.com")
+
+    # Non-admins cannot access admin dashboard endpoints (403)
+    assert (await async_client.get("/admin/dashboard/overview", headers=coop_hdrs)).status_code == 403
+    assert (await async_client.get("/admin/audit-logs", headers=inv_hdrs)).status_code == 403
+    assert (await async_client.get("/admin/reports", headers=inv_hdrs)).status_code == 403
+
+    # Create 2 packages: 1 stays PENDING_ADMIN (in review), 1 gets APPROVED + funded + T1 disbursed
+    pkg_pending = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(farmer_approved.id, title="Pending Cassava Package"),
+    )
+    assert pkg_pending.status_code == 201
+
+    pkg_active = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer_approved.id,
+            title="Active Maize Package",
+            fund_amount=1000000.0,
+            minimum_funding_target=500000.0,
+            maximum_investment=1000000.0,
+            farmers=[{"farmer_id": str(farmer_approved.id), "allocated_amount": 1000000.0}],
+        ),
+    )
+    assert pkg_active.status_code == 201
+    active_pkg_id = pkg_active.json()["id"]
+
+    # Approve active package (writes an AuditLog entry!)
+    assert (
+        await async_client.patch(
+            f"/admin/packages/{active_pkg_id}/review",
+            headers=admin_hdrs,
+            json={"action": "APPROVE"},
+        )
+    ).status_code == 200
+
+    # Investor invests 1,000,000 NGN & cooperative triggers T1 (300,000 NGN) + submits T2 milestone
+    db_session.add(
+        Wallet(
+            user_id=inv_approved.id,
+            available_balance=1000000.0,
+            locked_funds=0.0,
+            actively_distributed=0.0,
+        )
+    )
+    await db_session.commit()
+    assert (
+        await async_client.post(
+            f"/investments/{active_pkg_id}",
+            headers=inv_hdrs,
+            json={"amount": 1000000.0},
+        )
+    ).status_code == 201
+    assert (
+        await async_client.post(
+            "/disbursements/request",
+            headers=coop_hdrs,
+            json={"package_id": active_pkg_id},
+        )
+    ).status_code == 201
+    assert (
+        await async_client.post(
+            "/disbursements/milestones",
+            headers=coop_hdrs,
+            data={
+                "package_id": active_pkg_id,
+                "title": "Planting Done",
+                "description": "Seeds planted across full acreage.",
+            },
+        )
+    ).status_code == 201
+
+    # Seed an escalated complaint (counts in both open_complaints & open_risk_cases)
+    db_session.add(
+        Complaint(
+            submitted_by_id=inv_approved.id,
+            package_id=uuid.UUID(active_pkg_id),
+            subject="Delayed field report",
+            category=ComplaintCategory.DELIVERY,
+            description="Field photos overdue by 10 days.",
+            acknowledgment_accepted=True,
+            status=ComplaintStatus.ESCALATED,
+        )
+    )
+    await db_session.commit()
+
+    # 1. Platform Overview endpoint
+    ov_res = await async_client.get("/admin/dashboard/overview", headers=admin_hdrs)
+    assert ov_res.status_code == 200, ov_res.text
+    ov = ov_res.json()
+
+    assert ov["admin"]["email"] == "admin.dash@collabfarm.com"
+    assert ov["metrics"]["registered_users"] == 5
+    assert ov["metrics"]["verified_cooperatives"] == 1
+    assert ov["metrics"]["total_cooperatives"] == 2
+    assert ov["metrics"]["verified_investors"] == 1
+    assert ov["metrics"]["total_investors"] == 2
+    assert ov["metrics"]["verified_packages"] == 1
+    assert ov["metrics"]["total_packages"] == 2
+
+    # 2. Work Queue (all 8 cards)
+    wq = ov["work_queue"]
+    assert len(wq["cards"]) == 8
+    assert wq["users_awaiting_verification"] == 2  # 1 pending investor + 1 pending farmer
+    assert wq["cooperatives_awaiting_review"] == 1
+    assert wq["applications_to_review"] == 1
+    assert wq["milestones_awaiting_approval"] == 1
+    assert wq["open_risk_cases"] == 1
+    assert wq["open_complaints"] == 1
+
+    # Standalone work-queue endpoint matches
+    wq_res = await async_client.get("/admin/dashboard/work-queue", headers=admin_hdrs)
+    assert wq_res.status_code == 200
+    assert wq_res.json()["applications_to_review"] == 1
+
+    # 3. Funding Pipeline (donut + Invested/Disbursed/Reconciled bars)
+    fp = ov["funding_pipeline"]
+    assert fp["total_packages"] == 2
+    assert fp["in_review"] == 1
+    assert fp["approved_or_open"] == 1
+    assert fp["invested_amount"] == 1000000.0
+    assert fp["disbursed_amount"] == 300000.0
+    assert fp["disbursed_percentage"] == 30.0
+    assert fp["invested_percentage"] == 100.0
+    assert len(fp["bars"]) == 3
+
+    fp_res = await async_client.get("/admin/dashboard/funding-pipeline", headers=admin_hdrs)
+    assert fp_res.status_code == 200
+    assert fp_res.json()["disbursed_percentage"] == 30.0
+
+    # 4. Recent Activity & Audit Logs
+    assert len(ov["recent_activity"]) >= 1
+    assert any(item["category"] == "Package" for item in ov["recent_activity"])
+
+    audit_res = await async_client.get(
+        "/admin/audit-logs", params={"category": "Package"}, headers=admin_hdrs
+    )
+    assert audit_res.status_code == 200, audit_res.text
+    assert audit_res.json()["total"] >= 1
+    assert audit_res.json()["items"][0]["actor_email"] == "admin.dash@collabfarm.com"
+
+    # 5. Users Awaiting Verification & Open Risk Cases queue endpoints
+    pending_users_res = await async_client.get(
+        "/admin/dashboard/users-awaiting-verification", headers=admin_hdrs
+    )
+    assert pending_users_res.status_code == 200
+    assert pending_users_res.json()["total"] == 2
+    assert {i["entity_type"] for i in pending_users_res.json()["items"]} == {"investor", "farmer"}
+
+    risk_res = await async_client.get(
+        "/admin/dashboard/risk-cases", headers=admin_hdrs
+    )
+    assert risk_res.status_code == 200
+    assert risk_res.json()["total"] == 1
+    assert risk_res.json()["items"][0]["case_type"] == "escalated_complaint"
+
+    # 6. Reports (JSON & CSV export)
+    report_json = await async_client.get("/admin/reports", headers=admin_hdrs)
+    assert report_json.status_code == 200, report_json.text
+    assert report_json.json()["financials"]["total_invested"] == 1000000.0
+    assert report_json.json()["financials"]["total_disbursed"] == 300000.0
+
+    report_csv = await async_client.get(
+        "/admin/reports", params={"format": "csv"}, headers=admin_hdrs
+    )
+    assert report_csv.status_code == 200
+    assert "text/csv" in report_csv.headers["content-type"]
+    assert "total_invested,1000000.0" in report_csv.text
+
+
+
 
 

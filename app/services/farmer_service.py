@@ -36,6 +36,7 @@ from app.schemas.farmer_schema import (
 )
 from app.utils.cloudinary import upload_kyc_document
 from app.services.notification_service import add_notification
+from app.services.audit_log_service import add_audit_log
 
 
 class FarmerService:
@@ -134,6 +135,18 @@ class FarmerService:
             entity_type="farmer",
             entity_id=farmer.id,
             link=f"/farmers/{farmer.id}",
+        )
+        add_audit_log(
+            self.db,
+            actor=admin,
+            action=f"Verification {decision}",
+            description=(
+                f"{farmer.full_name} (Farmer): Submitted to "
+                f"{'Verified' if approved else 'Rejected'}"
+            ),
+            category="User verification",
+            entity_type="farmer",
+            entity_id=farmer.id,
         )
         await self.db.commit()
         return await self.fetch_farmer_with_relations(farmer_id)
@@ -409,6 +422,16 @@ class FarmerService:
                 entity_id=farmer.id,
                 link=f"/farmers/{farmer.id}",
             )
+        cat_label = str(getattr(cat_val, "value", cat_val) or "General").replace("_", " ").title()
+        add_audit_log(
+            self.db,
+            actor=user,
+            action="Farmer added",
+            description=f"{farmer.full_name} added. Farming category: {cat_label}",
+            category="Farmer",
+            entity_type="farmer",
+            entity_id=farmer.id,
+        )
         await self.db.commit()
         return await self.fetch_farmer_with_relations(farmer.id)
     
@@ -834,6 +857,7 @@ class FarmerService:
         elif full_name is not None:
             farmer.full_name = full_name
 
+        previous_category = getattr(farmer.farming_category, "value", farmer.farming_category)
         for key, value in update_fields.items():
             if value is not None:
                 setattr(farmer, key, value)
@@ -848,6 +872,24 @@ class FarmerService:
                 id_photo, "collabfarm/farmer_ids"
             )
             farmer.id_photo = id_photo_res["secure_url"]
+
+        new_category = getattr(farmer.farming_category, "value", farmer.farming_category)
+        if previous_category != new_category and previous_category and new_category:
+            desc = (
+                f"Farming category: {str(previous_category).replace('_', ' ').title()} "
+                f"to {str(new_category).replace('_', ' ').title()}"
+            )
+        else:
+            desc = f"{farmer.full_name} profile details updated."
+        add_audit_log(
+            self.db,
+            actor=user,
+            action="Farmer details updated",
+            description=desc,
+            category="Farmer",
+            entity_type="farmer",
+            entity_id=farmer.id,
+        )
 
         await self.db.commit()
         return await self.fetch_farmer_with_relations(farmer.id)
