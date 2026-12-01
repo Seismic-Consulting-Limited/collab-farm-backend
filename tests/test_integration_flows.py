@@ -1385,7 +1385,7 @@ async def test_admin_milestone_approval_router_flow(
     )
     assert t1_res.status_code == 201, t1_res.text
 
-    # Cooperative submits Tranche 2 milestone
+    # Cooperative submits Tranche 2 milestone -> next disbursement automatically requested!
     ms_res = await async_client.post(
         "/disbursements/milestones",
         headers=coop_hdrs,
@@ -1398,6 +1398,8 @@ async def test_admin_milestone_approval_router_flow(
     )
     assert ms_res.status_code == 201, ms_res.text
     ms_id = ms_res.json()["id"]
+    assert ms_res.json()["disbursement_requested"] is True
+    assert len(ms_res.json()["disbursement_ids"]) == 1
 
     # Non-admins cannot access /admin/milestones endpoints (403)
     for hdrs in (coop_hdrs, inv_hdrs):
@@ -1445,7 +1447,7 @@ async def test_admin_milestone_approval_router_flow(
         )
     ).status_code == 422
 
-    # Admin rejects with note -> removed from pending queue, disburse blocked (400)
+    # Admin rejects with note -> removed from pending queue, auto-requested disbursement rejected, disburse blocked (400)
     rej_res = await async_client.patch(
         f"/admin/milestones/{ms_id}/review",
         headers=admin_hdrs,
@@ -1454,27 +1456,33 @@ async def test_admin_milestone_approval_router_flow(
     assert rej_res.status_code == 200
     assert rej_res.json()["status"] == "REJECTED"
     assert rej_res.json()["is_approved"] is False
+    assert rej_res.json()["disbursement_requested"] is False
     assert rej_res.json()["reviewed_by_name"] == "Chidi Admin"
     assert (await async_client.get("/admin/milestones/pending", headers=admin_hdrs)).json()["total"] == 0
     assert (
         await async_client.post(f"/admin/milestones/{ms_id}/disburse", headers=admin_hdrs)
     ).status_code == 400
 
-    # Cooperative resubmits -> Admin approves -> Admin disburses next tranche
-    ms_retry = await async_client.post(
-        "/disbursements/milestones",
+    # Cooperative updates the rejected milestone in-place -> resets to PENDING & auto-requests disbursement!
+    ms_updated = await async_client.patch(
+        f"/disbursements/milestones/{ms_id}",
         headers=coop_hdrs,
         data={
-            "package_id": pkg_id,
             "title": "Planting Phase Evidence (GPS Verified)",
             "description": "Updated photos with GPS tags and signed delivery note.",
         },
+        files={"evidence": ("gps_photo.png", b"\x89PNG\r\n\x1a\n mock gps", "image/png")},
     )
-    assert ms_retry.status_code == 201
-    ms2_id = ms_retry.json()["id"]
+    assert ms_updated.status_code == 200, ms_updated.text
+    assert ms_updated.json()["id"] == ms_id
+    assert ms_updated.json()["status"] == "PENDING"
+    assert ms_updated.json()["disbursement_requested"] is True
+    assert len(ms_updated.json()["evidence"]) == 2
+    assert len(ms_updated.json()["disbursement_ids"]) == 1
 
+    # Admin verifies/approves -> then disburses next tranche directly (no separate coop request needed)
     approve_res = await async_client.patch(
-        f"/admin/milestones/{ms2_id}/review",
+        f"/admin/milestones/{ms_id}/review",
         headers=admin_hdrs,
         json={"approved": True, "note": "GPS and receipts verified"},
     )
@@ -1483,8 +1491,17 @@ async def test_admin_milestone_approval_router_flow(
     assert approve_res.json()["is_approved"] is True
     assert approve_res.json()["is_disbursed"] is False
 
+    # Updating an already-approved milestone is blocked (409)
+    assert (
+        await async_client.patch(
+            f"/disbursements/milestones/{ms_id}",
+            headers=coop_hdrs,
+            data={"title": "Late Edit Attempt"},
+        )
+    ).status_code == 409
+
     disburse_res = await async_client.post(
-        f"/admin/milestones/{ms2_id}/disburse",
+        f"/admin/milestones/{ms_id}/disburse",
         headers=admin_hdrs,
         json={"notes": "Released T2 via bank transfer"},
     )
@@ -1936,6 +1953,42 @@ async def test_admin_dashboard_endpoints_end_to_end(
     assert report_csv.status_code == 200
     assert "text/csv" in report_csv.headers["content-type"]
     assert "total_invested,1000000.0" in report_csv.text
+
+    # 7. Admin all-investors endpoint under Admin Investor Verification
+    assert (await async_client.get("/admin/investors", headers=inv_hdrs)).status_code == 403
+    all_investors = await async_client.get("/admin/investors", headers=admin_hdrs)
+    assert all_investors.status_code == 200, all_investors.text
+    assert all_investors.json()["total"] == 2
+    assert {i["email"] for i in all_investors.json()["items"]} == {
+        "inv.ok@collabfarm.com",
+        "inv.pending@collabfarm.com",
+    }
+    approved_only = await async_client.get(
+        "/admin/investors",
+        params={"verification_status": "approved"},
+        headers=admin_hdrs,
+    )
+    assert approved_only.status_code == 200
+    assert approved_only.json()["total"] == 1
+    assert approved_only.json()["items"][0]["email"] == "inv.ok@collabfarm.com"
+
+    # 8. Admin all-cooperatives endpoint under Admin Cooperative Verification
+    assert (await async_client.get("/admin/cooperatives", headers=coop_hdrs)).status_code == 403
+    all_coops = await async_client.get("/admin/cooperatives", headers=admin_hdrs)
+    assert all_coops.status_code == 200, all_coops.text
+    assert all_coops.json()["total"] == 2
+    assert {c["email"] for c in all_coops.json()["items"]} == {
+        "coop.ok@collabfarm.com",
+        "coop.pending@collabfarm.com",
+    }
+    search_coops = await async_client.get(
+        "/admin/cooperatives",
+        params={"search": "Kaduna Verified", "verification_status": "approved"},
+        headers=admin_hdrs,
+    )
+    assert search_coops.status_code == 200
+    assert search_coops.json()["total"] == 1
+    assert search_coops.json()["items"][0]["email"] == "coop.ok@collabfarm.com"
 
 
 

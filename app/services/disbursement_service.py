@@ -670,6 +670,16 @@ class DisbursementService:
             status=milestone.status,
             is_approved=is_approved,
             is_disbursed=is_disbursed,
+            disbursement_requested=any(
+                d.status
+                in {
+                    DisbursementStatus.PENDING,
+                    DisbursementStatus.REVIEWING,
+                    DisbursementStatus.DISBURSED,
+                    DisbursementStatus.COMPLETED,
+                }
+                for d in (milestone.disbursements or [])
+            ),
             submitted_by_name=(
                 _get_user_display_name(milestone.submitted_by)
                 if milestone.submitted_by
@@ -874,7 +884,7 @@ class DisbursementService:
                 ),
             )
 
-        existing_request = (
+        existing_rows = (
             await self.session.execute(
                 select(Disbursement).where(
                     Disbursement.milestone_id == latest_milestone.id,
@@ -883,11 +893,20 @@ class DisbursementService:
                     ),
                 )
             )
-        ).scalars().first()
-        if existing_request:
-            raise HTTPException(
-                status_code=http_status.HTTP_409_CONFLICT,
-                detail=f"A disbursement request for '{tranche_name}' is already awaiting admin release.",
+        ).scalars().all()
+        if existing_rows:
+            return DisbursementRequestResponse(
+                status="success",
+                message=f"Disbursement request for {tranche_name} is already awaiting admin release.",
+                auto_disbursed=False,
+                package_id=package.id,
+                tranche_number=tranche_number,
+                tranche_name=tranche_name,
+                tranche_amount=tranche_amount,
+                disbursement_status=DisbursementStatus.REVIEWING,
+                milestone_id=latest_milestone.id,
+                disbursement_ids=[d.id for d in existing_rows],
+                tranches=[DisbursementTrancheSchema(**t) for t in progress["tranches"]],
             )
 
         requested: List[Disbursement] = []
@@ -945,6 +964,74 @@ class DisbursementService:
             disbursement_ids=[d.id for d in requested],
             tranches=[DisbursementTrancheSchema(**t) for t in progress["tranches"]],
         )
+
+    async def _ensure_auto_disbursement_request_for_milestone(
+        self,
+        package: Package,
+        milestone: DisbursementMilestone,
+        cooperative: User,
+    ) -> List[Disbursement]:
+        """Automatically create (or reactivate) REVIEWING disbursement rows for the milestone's tranche."""
+        existing_active = (
+            await self.session.execute(
+                select(Disbursement).where(
+                    Disbursement.milestone_id == milestone.id,
+                    Disbursement.status.in_(
+                        [DisbursementStatus.PENDING, DisbursementStatus.REVIEWING]
+                    ),
+                )
+            )
+        ).scalars().all()
+        if existing_active:
+            return list(existing_active)
+
+        now = datetime.now(timezone.utc)
+        existing_rejected = (
+            await self.session.execute(
+                select(Disbursement).where(
+                    Disbursement.milestone_id == milestone.id,
+                    Disbursement.status == DisbursementStatus.REJECTED,
+                )
+            )
+        ).scalars().all()
+        if existing_rejected:
+            for row in existing_rejected:
+                row.status = DisbursementStatus.REVIEWING
+                row.disbursement_date = now
+                row.notes = (
+                    f"Auto-requested upon milestone update ({milestone.tranche_name})"
+                )
+            await self.session.flush()
+            return list(existing_rejected)
+
+        allocations = self._allocate_tranche_across_farmers(
+            package, float(milestone.tranche_amount)
+        )
+        created: List[Disbursement] = []
+        for farmer_id, farmer_share in allocations:
+            row = Disbursement(
+                package_id=package.id,
+                cooperative_id=cooperative.id,
+                farmer_id=farmer_id,
+                recorded_by_id=cooperative.id,
+                milestone_id=milestone.id,
+                tranche_number=milestone.tranche_number,
+                tranche_name=milestone.tranche_name,
+                amount=farmer_share,
+                disbursement_date=now,
+                transaction_reference=(
+                    f"DSB-T{milestone.tranche_number}-{uuid.uuid4().hex[:10].upper()}"
+                ),
+                status=DisbursementStatus.REVIEWING,
+                notes=(
+                    f"Auto-requested upon milestone submission ({milestone.tranche_name})"
+                ),
+            )
+            self.session.add(row)
+            created.append(row)
+
+        await self.session.flush()
+        return created
 
     async def submit_milestone(
         self,
@@ -1050,6 +1137,11 @@ class DisbursementService:
         self.session.add(milestone)
         await self.session.flush()
 
+        # Automatically request the next tranche disbursement to admins upon milestone submission
+        await self._ensure_auto_disbursement_request_for_milestone(
+            package, milestone, cooperative
+        )
+
         admin_ids = (
             await self.session.execute(
                 select(User.id).where(User.role == UserRole.ADMIN)
@@ -1059,10 +1151,11 @@ class DisbursementService:
             add_notification(
                 self.session,
                 admin_id,
-                "Disbursement milestone submitted",
+                "Milestone submitted & disbursement requested",
                 (
                     f"{_get_cooperative_display_name(cooperative)} submitted milestone "
-                    f"'{milestone.title}' for {milestone.tranche_name} on '{package.title}'."
+                    f"'{milestone.title}' for {milestone.tranche_name} "
+                    f"(₦{tranche_amount:,.2f}) on '{package.title}'. Verify to disburse."
                 ),
                 "MILESTONE_SUBMITTED",
                 actor_id=cooperative.id,
@@ -1070,6 +1163,106 @@ class DisbursementService:
                 entity_id=milestone.id,
                 link=f"/admin/milestones/{milestone.id}",
             )
+        add_audit_log(
+            self.session,
+            actor=cooperative,
+            action="Milestone submitted & disbursement requested",
+            description=(
+                f"{milestone.tranche_name} (₦{tranche_amount:,.2f}) on '{package.title}': "
+                f"{milestone.title}"
+            ),
+            category="Milestone",
+            entity_type="milestone",
+            entity_id=milestone.id,
+        )
+
+        await self.session.commit()
+        loaded = await self._load_milestone(milestone.id)
+        return self._serialize_milestone(loaded)
+
+    async def update_milestone(
+        self,
+        cooperative: User,
+        *,
+        milestone_id: uuid.UUID,
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+        evidence_files: Optional[List[UploadFile]] = None,
+    ) -> MilestoneRead:
+        if cooperative.role != UserRole.COOPERATIVE:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Only cooperatives can update disbursement milestones.",
+            )
+
+        milestone = await self._load_milestone(milestone_id)
+        if milestone.cooperative_id != cooperative.id:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="You can only update milestones for your own cooperative.",
+            )
+        if milestone.status == MilestoneStatus.APPROVED or milestone.disbursed_at is not None:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail="Approved or already-disbursed milestones cannot be modified.",
+            )
+
+        if title is not None and title.strip():
+            milestone.title = title.strip()
+        if description is not None and description.strip():
+            milestone.description = description.strip()
+
+        new_evidence = await self._upload_milestone_evidence(
+            milestone.package_id, evidence_files
+        )
+        if new_evidence:
+            milestone.evidence = [*(milestone.evidence or []), *new_evidence]
+
+        # Re-open rejected milestones back into PENDING review and auto-request disbursement
+        if milestone.status == MilestoneStatus.REJECTED:
+            milestone.status = MilestoneStatus.PENDING
+            milestone.review_note = None
+            milestone.reviewed_by_id = None
+            milestone.reviewed_at = None
+
+        package = await self._load_package_for_tranche_ops(milestone.package_id)
+        await self._ensure_auto_disbursement_request_for_milestone(
+            package, milestone, cooperative
+        )
+
+        admin_ids = (
+            await self.session.execute(
+                select(User.id).where(User.role == UserRole.ADMIN)
+            )
+        ).scalars().all()
+        for admin_id in admin_ids:
+            add_notification(
+                self.session,
+                admin_id,
+                "Milestone updated & disbursement requested",
+                (
+                    f"{_get_cooperative_display_name(cooperative)} updated milestone "
+                    f"'{milestone.title}' for {milestone.tranche_name} "
+                    f"(₦{float(milestone.tranche_amount):,.2f}) on '{package.title}'. Verify to disburse."
+                ),
+                "MILESTONE_UPDATED",
+                actor_id=cooperative.id,
+                entity_type="milestone",
+                entity_id=milestone.id,
+                link=f"/admin/milestones/{milestone.id}",
+            )
+        add_audit_log(
+            self.session,
+            actor=cooperative,
+            action="Milestone updated & disbursement requested",
+            description=(
+                f"{milestone.tranche_name} (₦{float(milestone.tranche_amount):,.2f}) "
+                f"on '{package.title}': {milestone.title}"
+            ),
+            category="Milestone",
+            entity_type="milestone",
+            entity_id=milestone.id,
+        )
 
         await self.session.commit()
         loaded = await self._load_milestone(milestone.id)

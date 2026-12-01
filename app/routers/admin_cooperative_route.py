@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_async_session
-from app.models.user_model import User
+from app.models.user_model import User, VerificationStatus
 from app.schemas.profile_schema import (
     AdminCooperativeReviewItem,
     PaginatedAdminCooperativeReviewResponse,
@@ -31,6 +31,26 @@ async def list_pending_cooperative_reviews(
     db: AsyncSession = Depends(get_async_session),
 ):
     return await ProfileService(db).list_pending_cooperative_reviews(page, page_size)
+
+
+@router.get("", response_model=PaginatedAdminCooperativeReviewResponse)
+async def list_all_cooperatives(
+    search: str | None = Query(
+        None, description="Search by cooperative name, state, email, or phone"
+    ),
+    verification_status: VerificationStatus | None = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(12, ge=1, le=100),
+    _admin: User = Depends(current_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Return all registered cooperatives on the platform with optional filters."""
+    return await ProfileService(db).list_cooperatives(
+        search=search,
+        verification_status=verification_status,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.patch(

@@ -72,13 +72,42 @@ async def submit_disbursement_milestone(
     user: User = Depends(cooperative_write_access),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """Submit milestone proof for the next tranche disbursement (tranches 2-4)."""
+    """
+    Submit milestone proof for the next tranche (tranches 2-4) and automatically
+    request the next tranche disbursement to admins for verification & release.
+    """
     return await DisbursementService(session).submit_milestone(
         cooperative=user,
         package_id=package_id,
         title=title,
         description=description,
         tranche_number=tranche_number,
+        evidence_files=evidence,
+    )
+
+
+@router.patch(
+    "/milestones/{milestone_id}",
+    response_model=MilestoneRead,
+    status_code=status.HTTP_200_OK,
+)
+async def update_disbursement_milestone(
+    milestone_id: uuid.UUID,
+    title: Optional[str] = Form(None, min_length=3, max_length=200),
+    description: Optional[str] = Form(None, min_length=10, max_length=10000),
+    evidence: Optional[List[UploadFile]] = File(None),
+    user: User = Depends(cooperative_write_access),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """
+    Update a pending or rejected milestone (resubmitting if rejected) and
+    automatically request the next tranche disbursement to admins.
+    """
+    return await DisbursementService(session).update_milestone(
+        cooperative=user,
+        milestone_id=milestone_id,
+        title=title,
+        description=description,
         evidence_files=evidence,
     )
 

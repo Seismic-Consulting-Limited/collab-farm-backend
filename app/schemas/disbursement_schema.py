@@ -186,6 +186,7 @@ class MilestoneRead(BaseModel):
     status: MilestoneStatus
     is_approved: bool = False
     is_disbursed: bool = False
+    disbursement_requested: bool = False
     submitted_by_name: Optional[str] = None
     review_note: Optional[str] = None
     reviewed_by_name: Optional[str] = None

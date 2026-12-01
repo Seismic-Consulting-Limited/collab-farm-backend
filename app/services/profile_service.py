@@ -16,7 +16,7 @@ from app.models.user_model import InvestorType, User, UserRole, VerificationStat
 from app.utils.cloudinary import upload_kyc_document
 from app.services.notification_service import add_notification
 from app.services.audit_log_service import add_audit_log
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import selectinload
 import uuid
 from typing import Optional
@@ -70,6 +70,75 @@ class ProfileService:
             .offset((page - 1) * page_size)
             .limit(page_size)
         )).scalars().unique().all()
+
+        items = []
+        for user in users:
+            profile = await self.get_user_profile(user.id)
+            items.append(
+                AdminCooperativeReviewItem(
+                    id=user.id,
+                    email=user.email,
+                    first_name=user.first_name,
+                    last_name=user.last_name,
+                    phone_number=user.phone_number,
+                    verification_status=user.verification_status,
+                    verification_note=user.verification_note,
+                    profile=profile.profile,
+                    created_at=user.created_at,
+                )
+            )
+        return PaginatedAdminCooperativeReviewResponse(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=math.ceil(total / page_size) if total else 0,
+        )
+
+    async def list_cooperatives(
+        self,
+        *,
+        search: Optional[str] = None,
+        verification_status: Optional[VerificationStatus] = None,
+        page: int = 1,
+        page_size: int = 12,
+    ) -> PaginatedAdminCooperativeReviewResponse:
+        query = (
+            select(User)
+            .outerjoin(CooperativeProfile, CooperativeProfile.user_id == User.id)
+            .where(User.role == UserRole.COOPERATIVE)
+        )
+        if verification_status is not None:
+            query = query.where(User.verification_status == verification_status)
+        if search and search.strip():
+            term = f"%{search.strip()}%"
+            query = query.where(
+                or_(
+                    User.email.ilike(term),
+                    User.first_name.ilike(term),
+                    User.last_name.ilike(term),
+                    User.phone_number.ilike(term),
+                    CooperativeProfile.cooperative_name.ilike(term),
+                    CooperativeProfile.state.ilike(term),
+                )
+            )
+
+        total = (
+            await self.db.execute(
+                select(func.count()).select_from(
+                    query.with_only_columns(User.id).distinct().subquery()
+                )
+            )
+        ).scalar() or 0
+
+        users = (
+            await self.db.execute(
+                query.options(selectinload(User.cooperative_profile))
+                .order_by(User.created_at.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars().unique().all()
 
         items = []
         for user in users:
@@ -173,6 +242,73 @@ class ProfileService:
             .offset((page - 1) * page_size)
             .limit(page_size)
         )).scalars().unique().all()
+
+        items = []
+        for user in users:
+            profile = await self.get_user_profile(user.id)
+            items.append(
+                AdminInvestorReviewItem(
+                    id=user.id,
+                    email=user.email,
+                    first_name=user.first_name,
+                    last_name=user.last_name,
+                    phone_number=user.phone_number,
+                    investor_type=user.investor_type,
+                    verification_status=user.verification_status,
+                    verification_note=user.verification_note,
+                    profile=profile.profile,
+                    created_at=user.created_at,
+                )
+            )
+        return PaginatedAdminInvestorReviewResponse(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=math.ceil(total / page_size) if total else 0,
+        )
+
+    async def list_investors(
+        self,
+        *,
+        search: Optional[str] = None,
+        verification_status: Optional[VerificationStatus] = None,
+        investor_type: Optional[InvestorType] = None,
+        page: int = 1,
+        page_size: int = 12,
+    ) -> PaginatedAdminInvestorReviewResponse:
+        filters = [User.role == UserRole.INVESTOR]
+        if verification_status is not None:
+            filters.append(User.verification_status == verification_status)
+        if investor_type is not None:
+            filters.append(User.investor_type == investor_type)
+        if search and search.strip():
+            term = f"%{search.strip()}%"
+            filters.append(
+                or_(
+                    User.email.ilike(term),
+                    User.first_name.ilike(term),
+                    User.last_name.ilike(term),
+                    User.phone_number.ilike(term),
+                )
+            )
+
+        total = (
+            await self.db.execute(select(func.count(User.id)).where(*filters))
+        ).scalar() or 0
+        users = (
+            await self.db.execute(
+                select(User)
+                .options(
+                    selectinload(User.individual_profile),
+                    selectinload(User.group_profile),
+                )
+                .where(*filters)
+                .order_by(User.created_at.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars().unique().all()
 
         items = []
         for user in users:
