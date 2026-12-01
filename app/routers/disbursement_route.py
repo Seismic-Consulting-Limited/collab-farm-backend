@@ -1,20 +1,27 @@
 import uuid
 from datetime import datetime
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from typing import List, Optional
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_async_session
-from app.models.disbursement_model import DisbursementStatus
-from app.models.user_model import User
+from app.models.disbursement_model import DisbursementStatus, MilestoneStatus
+from app.models.user_model import User, UserRole
 from app.schemas.disbursement_schema import (
     DisbursementDetailResponse,
     DisbursementMetricsResponse,
     DisbursementPaginatedResponse,
+    DisbursementRequestResponse,
+    DisbursementRequestSchema,
     DisbursementStatusUpdateSchema,
+    MilestoneDisburseResponse,
+    MilestoneDisburseSchema,
+    MilestonePaginatedResponse,
+    MilestoneRead,
+    MilestoneReviewSchema,
 )
 from app.services.disbursement_service import DisbursementService
-from app.users import current_active_user, current_admin_user
+from app.users import cooperative_write_access, current_active_user, current_admin_user
 
 router = APIRouter(prefix="/disbursements", tags=["Disbursements Management"])
 
@@ -29,6 +36,131 @@ async def get_disbursement_metrics(
     session: AsyncSession = Depends(get_async_session),
 ):
     return await DisbursementService(session).get_metrics(cooperative_id=user.id)
+
+
+@router.post(
+    "/request",
+    response_model=DisbursementRequestResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def request_tranche_disbursement(
+    payload: DisbursementRequestSchema,
+    user: User = Depends(cooperative_write_access),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """
+    Request the next tranche disbursement for an approved package.
+    Tranche 1 is disbursed automatically; subsequent tranches require an approved milestone.
+    """
+    return await DisbursementService(session).request_disbursement(
+        cooperative=user, payload=payload
+    )
+
+
+@router.post(
+    "/milestones",
+    response_model=MilestoneRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def submit_disbursement_milestone(
+    package_id: uuid.UUID = Form(...),
+    title: str = Form(..., min_length=3, max_length=200),
+    description: str = Form(..., min_length=10, max_length=10000),
+    tranche_number: Optional[int] = Form(None, ge=1, le=4),
+    evidence: Optional[List[UploadFile]] = File(None),
+    user: User = Depends(cooperative_write_access),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Submit milestone proof for the next tranche disbursement (tranches 2-4)."""
+    return await DisbursementService(session).submit_milestone(
+        cooperative=user,
+        package_id=package_id,
+        title=title,
+        description=description,
+        tranche_number=tranche_number,
+        evidence_files=evidence,
+    )
+
+
+@router.get(
+    "/milestones",
+    response_model=MilestonePaginatedResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def list_disbursement_milestones(
+    package_id: Optional[uuid.UUID] = Query(None),
+    cooperative_id: Optional[uuid.UUID] = Query(None),
+    status_filter: Optional[MilestoneStatus] = Query(None, alias="status"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    items, total = await DisbursementService(session).list_milestones(
+        user=user,
+        package_id=package_id,
+        cooperative_id=cooperative_id,
+        status_filter=status_filter,
+        page=page,
+        page_size=page_size,
+    )
+    return MilestonePaginatedResponse(
+        total=total,
+        page=page,
+        page_size=page_size,
+        items=items,
+    )
+
+
+@router.get(
+    "/milestones/{milestone_id}",
+    response_model=MilestoneRead,
+    status_code=status.HTTP_200_OK,
+)
+async def get_disbursement_milestone(
+    milestone_id: uuid.UUID,
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    return await DisbursementService(session).get_milestone_detail(
+        user=user, milestone_id=milestone_id
+    )
+
+
+@router.patch(
+    "/milestones/{milestone_id}/review",
+    response_model=MilestoneRead,
+    status_code=status.HTTP_200_OK,
+)
+async def review_disbursement_milestone(
+    milestone_id: uuid.UUID,
+    payload: MilestoneReviewSchema,
+    admin: User = Depends(current_admin_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Admin approves or rejects a cooperative's milestone submission."""
+    return await DisbursementService(session).review_milestone(
+        admin=admin, milestone_id=milestone_id, payload=payload
+    )
+
+
+@router.post(
+    "/milestones/{milestone_id}/disburse",
+    response_model=MilestoneDisburseResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def disburse_milestone_tranche(
+    milestone_id: uuid.UUID,
+    payload: Optional[MilestoneDisburseSchema] = None,
+    admin: User = Depends(current_admin_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Admin disburses the next tranche funds for an approved milestone."""
+    return await DisbursementService(session).disburse_approved_milestone(
+        admin=admin,
+        milestone_id=milestone_id,
+        notes=payload.notes if payload else None,
+    )
 
 
 @router.get(
@@ -51,8 +183,9 @@ async def list_disbursements(
     user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session),
 ):
+    scoped_coop_id = None if user.role == UserRole.ADMIN else user.id
     items, total = await DisbursementService(session).get_disbursements(
-        cooperative_id=user.id,
+        cooperative_id=scoped_coop_id,
         search=search,
         package_type=package_type,
         status=status,
@@ -79,9 +212,10 @@ async def get_disbursement_detail(
     user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session),
 ):
+    scoped_coop_id = None if user.role == UserRole.ADMIN else user.id
     try:
         return await DisbursementService(session).get_disbursement_detail(
-            disbursement_id=disbursement_id, cooperative_id=user.id
+            disbursement_id=disbursement_id, cooperative_id=scoped_coop_id
         )
     except ValueError as e:
         raise HTTPException(

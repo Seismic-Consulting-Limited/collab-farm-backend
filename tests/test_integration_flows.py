@@ -838,3 +838,319 @@ async def test_expired_funding_date_closes_package_visible_but_blocks_investment
     assert float(wallet_after.json()["available_balance"]) == 500000.0
     assert float(wallet_after.json()["locked_funds"]) == 500000.0
 
+
+@pytest.mark.asyncio
+async def test_cooperative_tranche_disbursement_and_milestone_approval_lifecycle(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    await create_user_in_db(
+        db_session, email="admin.ms@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.ms@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    investor = await create_user_in_db(
+        db_session,
+        email="inv.ms@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer_1 = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Bello Sani", nin="11111111111"
+    )
+    farmer_2 = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Amina Yusuf", nin="22222222222"
+    )
+
+    admin_hdrs = await login_headers(async_client, "admin.ms@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.ms@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.ms@collabfarm.com")
+
+    # Create a 1,000,000 NGN CROP_FARMING package split 60/40 across 2 farmers
+    # Funding plan for CROP_FARMING: T1=30% (300k), T2=30% (300k), T3=25% (250k), T4=15% (150k)
+    pkg_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer_1.id,
+            title="Kano Rice Tranche Package",
+            fund_amount=1000000.0,
+            minimum_funding_target=500000.0,
+            maximum_investment=1000000.0,
+            farmers=[
+                {"farmer_id": str(farmer_1.id), "allocated_amount": 600000.0},
+                {"farmer_id": str(farmer_2.id), "allocated_amount": 400000.0},
+            ],
+        ),
+    )
+    assert pkg_res.status_code == 201, pkg_res.text
+    pkg_id = pkg_res.json()["id"]
+
+    # Package must be approved before requesting disbursement
+    pre_approve_req = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id},
+    )
+    assert pre_approve_req.status_code == 400
+
+    # Approve package and let investor invest so notifications cover investors too
+    await async_client.patch(
+        f"/admin/packages/{pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+    db_session.add(
+        Wallet(
+            user_id=investor.id,
+            available_balance=1000000.0,
+            locked_funds=0.0,
+            actively_distributed=0.0,
+        )
+    )
+    await db_session.commit()
+    await async_client.post(
+        f"/investments/{pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 1000000.0},
+    )
+
+    # Investors cannot request cooperative disbursements or submit milestones (403)
+    inv_req = await async_client.post(
+        "/disbursements/request",
+        headers=inv_hdrs,
+        json={"package_id": pkg_id},
+    )
+    assert inv_req.status_code == 403
+
+    inv_ms = await async_client.post(
+        "/disbursements/milestones",
+        headers=inv_hdrs,
+        data={
+            "package_id": pkg_id,
+            "title": "Unauthorized",
+            "description": "Investors should not submit milestones.",
+        },
+    )
+    assert inv_ms.status_code == 403
+
+    # Submitting a milestone BEFORE T1 is disbursed is blocked (T1 is automatic)
+    early_ms = await async_client.post(
+        "/disbursements/milestones",
+        headers=coop_hdrs,
+        data={
+            "package_id": pkg_id,
+            "title": "Early milestone",
+            "description": "Trying to submit before T1 is released.",
+        },
+    )
+    assert early_ms.status_code == 400
+
+    # 1. Cooperative requests Tranche 1 -> AUTOMATICALLY DISBURSED (300,000 NGN = 180k + 120k)
+    t1_res = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id, "notes": "Kickoff land preparation"},
+    )
+    assert t1_res.status_code == 201, t1_res.text
+    t1_body = t1_res.json()
+    assert t1_body["auto_disbursed"] is True
+    assert t1_body["tranche_number"] == 1
+    assert t1_body["tranche_amount"] == 300000.0
+    assert t1_body["disbursement_status"] == "DISBURSED"
+    assert len(t1_body["disbursement_ids"]) == 2
+    assert t1_body["tranches"][0]["passed"] is True
+    assert t1_body["tranches"][1]["is_current"] is True
+
+    # Verify T1 auto-created ONGOING settlements for both farmers
+    t1_settlements = (
+        await db_session.execute(
+            select(Settlement).where(Settlement.package_id == uuid.UUID(pkg_id))
+        )
+    ).scalars().all()
+    assert len(t1_settlements) == 2
+    assert sum(float(s.amount_settled) for s in t1_settlements) == 300000.0
+
+    # 2. Requesting Tranche 2 WITHOUT a milestone is blocked
+    t2_no_ms = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id},
+    )
+    assert t2_no_ms.status_code == 400
+    assert "milestone" in t2_no_ms.json()["detail"].lower()
+
+    # 3. Cooperative submits Milestone for Tranche 2 with evidence file
+    ms2_res = await async_client.post(
+        "/disbursements/milestones",
+        headers=coop_hdrs,
+        data={
+            "package_id": pkg_id,
+            "title": "Land Prep & Input Delivery Complete",
+            "description": "All 2 farms cleared, ploughed, and fertilizer receipts uploaded.",
+        },
+        files={
+            "evidence": (
+                "land_prep_receipt.pdf",
+                b"%PDF-1.4 receipt evidence",
+                "application/pdf",
+            )
+        },
+    )
+    assert ms2_res.status_code == 201, ms2_res.text
+    ms2_id = ms2_res.json()["id"]
+    assert ms2_res.json()["tranche_number"] == 2
+    assert ms2_res.json()["tranche_amount"] == 300000.0
+    assert ms2_res.json()["status"] == "PENDING"
+    assert len(ms2_res.json()["evidence"]) == 1
+    assert len(ms2_res.json()["required_conditions"]) > 0
+
+    # Cooperative still cannot request T2 while milestone is PENDING
+    t2_pending_ms = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id},
+    )
+    assert t2_pending_ms.status_code == 400
+    assert "pending admin review" in t2_pending_ms.json()["detail"].lower()
+
+    # Admin views pending milestones
+    admin_ms_list = await async_client.get(
+        "/disbursements/milestones",
+        params={"status": "PENDING"},
+        headers=admin_hdrs,
+    )
+    assert admin_ms_list.status_code == 200
+    assert admin_ms_list.json()["total"] == 1
+    assert admin_ms_list.json()["items"][0]["id"] == ms2_id
+
+    # Admin CANNOT disburse before approving milestone
+    premature_disb = await async_client.post(
+        f"/disbursements/milestones/{ms2_id}/disburse",
+        headers=admin_hdrs,
+    )
+    assert premature_disb.status_code == 400
+
+    # 4. Admin rejects T2 milestone -> cooperative can resubmit
+    reject_ms2 = await async_client.patch(
+        f"/disbursements/milestones/{ms2_id}/review",
+        headers=admin_hdrs,
+        json={"approved": False, "note": "Please attach inspection report too."},
+    )
+    assert reject_ms2.status_code == 200, reject_ms2.text
+    assert reject_ms2.json()["status"] == "REJECTED"
+
+    # Admin still cannot disburse a rejected milestone
+    disb_rejected = await async_client.post(
+        f"/disbursements/milestones/{ms2_id}/disburse",
+        headers=admin_hdrs,
+    )
+    assert disb_rejected.status_code == 400
+
+    # Cooperative resubmits T2 milestone
+    ms2_retry = await async_client.post(
+        "/disbursements/milestones",
+        headers=coop_hdrs,
+        data={
+            "package_id": pkg_id,
+            "title": "Land Prep + Field Inspection Report",
+            "description": "Uploaded full supplier receipts and signed land inspection report.",
+        },
+        files={
+            "evidence": (
+                "inspection.png",
+                b"\x89PNG\r\n\x1a\n mock image",
+                "image/png",
+            )
+        },
+    )
+    assert ms2_retry.status_code == 201, ms2_retry.text
+    ms2_approved_id = ms2_retry.json()["id"]
+
+    # 5. Admin approves T2 milestone
+    approve_ms2 = await async_client.patch(
+        f"/disbursements/milestones/{ms2_approved_id}/review",
+        headers=admin_hdrs,
+        json={"approved": True, "note": "Verified land prep & receipts."},
+    )
+    assert approve_ms2.status_code == 200, approve_ms2.text
+    assert approve_ms2.json()["status"] == "APPROVED"
+
+    # Cooperative requests T2 disbursement (enters REVIEWING awaiting admin release)
+    t2_req = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id, "notes": "Ready for planting tranche"},
+    )
+    assert t2_req.status_code == 201, t2_req.text
+    assert t2_req.json()["auto_disbursed"] is False
+    assert t2_req.json()["disbursement_status"] == "REVIEWING"
+    assert t2_req.json()["tranche_number"] == 2
+    assert t2_req.json()["milestone_id"] == ms2_approved_id
+
+    # Admin disburses T2 funds based on approved milestone
+    disb_t2 = await async_client.post(
+        f"/disbursements/milestones/{ms2_approved_id}/disburse",
+        headers=admin_hdrs,
+        json={"notes": "T2 Planting funds wired"},
+    )
+    assert disb_t2.status_code == 200, disb_t2.text
+    assert disb_t2.json()["total_disbursed_for_tranche"] == 300000.0
+    assert disb_t2.json()["milestone"]["disbursed_at"] is not None
+    assert disb_t2.json()["tranches"][0]["passed"] is True
+    assert disb_t2.json()["tranches"][1]["passed"] is True
+    assert disb_t2.json()["tranches"][2]["is_current"] is True
+
+    # Double-disbursing the same approved milestone is blocked (409)
+    dup_disb_t2 = await async_client.post(
+        f"/disbursements/milestones/{ms2_approved_id}/disburse",
+        headers=admin_hdrs,
+    )
+    assert dup_disb_t2.status_code == 409
+
+    # 6. Fast-track T3 (250k) & T4 (150k) using approve + disburse_now=True
+    for expected_tranche, expected_amt in ((3, 250000.0), (4, 150000.0)):
+        ms_res = await async_client.post(
+            "/disbursements/milestones",
+            headers=coop_hdrs,
+            data={
+                "package_id": pkg_id,
+                "title": f"Tranche {expected_tranche} Milestone Complete",
+                "description": f"Field inspection and photos verified for tranche {expected_tranche}.",
+            },
+        )
+        assert ms_res.status_code == 201, ms_res.text
+        assert ms_res.json()["tranche_number"] == expected_tranche
+        assert ms_res.json()["tranche_amount"] == expected_amt
+
+        rev_res = await async_client.patch(
+            f"/disbursements/milestones/{ms_res.json()['id']}/review",
+            headers=admin_hdrs,
+            json={
+                "approved": True,
+                "note": f"Approved & disbursed T{expected_tranche}",
+                "disburse_now": True,
+            },
+        )
+        assert rev_res.status_code == 200, rev_res.text
+        assert rev_res.json()["status"] == "APPROVED"
+        assert rev_res.json()["disbursed_at"] is not None
+
+    # 7. All 4 tranches (100% = 1,000,000 NGN) disbursed -> further request blocked (400)
+    done_req = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id},
+    )
+    assert done_req.status_code == 400
+    assert "already been disbursed" in done_req.json()["detail"].lower()
+
+    metrics_res = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
+    assert metrics_res.status_code == 200
+    assert metrics_res.json()["total_disbursed"] == 1000000.0
+
+

@@ -2,27 +2,49 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional, List, Tuple
+from fastapi import HTTPException, UploadFile, status as http_status
 from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.disbursement_model import Disbursement, DisbursementStatus
+from app.models.disbursement_model import (
+    Disbursement,
+    DisbursementMilestone,
+    DisbursementStatus,
+    MilestoneStatus,
+)
 from app.models.settlement_model import Settlement, SettlementStatus
 from app.models.farmer_model import Farmer
-from app.models.package_model import Package
+from app.models.package_model import Package, PackageReviewStatus
 from app.models.cooperative_investment_model import Investment
-from app.models.user_model import User
+from app.models.user_model import User, UserRole
 from app.schemas.disbursement_schema import (
     DisbursementMetricsResponse,
     DisbursementDetailResponse,
     DisbursementListItemResponse,
+    DisbursementRequestResponse,
+    DisbursementRequestSchema,
     DisbursementTrancheSchema,
     FarmerSummarySchema,
+    MilestoneDisburseResponse,
+    MilestoneEvidenceItem,
+    MilestoneRead,
+    MilestoneReviewSchema,
     PackageSummarySchema,
     DisbursementStatusUpdateSchema,
 )
-from app.utils.funding_plan import calculate_funding_progress
+from app.utils.cloudinary import upload_kyc_document
+from app.utils.funding_plan import build_funding_plan, calculate_funding_progress
 from app.services.notification_service import add_notification
+
+
+MAX_MILESTONE_EVIDENCE_SIZE = 5 * 1024 * 1024
+ALLOWED_MILESTONE_EVIDENCE_TYPES = {
+    "application/pdf",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+}
 
 
 def _calculate_growth_pct(current: float, previous: float) -> float:
@@ -42,6 +64,15 @@ def _get_user_display_name(user: Optional[User]) -> str:
     full_name = f"{first} {last}".strip()
 
     return full_name if full_name else getattr(user, "email", "Admin User")
+
+
+def _get_cooperative_display_name(user: Optional[User]) -> Optional[str]:
+    if not user:
+        return None
+    profile = getattr(user, "cooperative_profile", None)
+    if profile and getattr(profile, "cooperative_name", None):
+        return profile.cooperative_name
+    return _get_user_display_name(user)
 
 
 class DisbursementService:
@@ -76,6 +107,40 @@ class DisbursementService:
         )
 
     @staticmethod
+    def _next_unreleased_tranche(progress: dict) -> Optional[Tuple[int, dict]]:
+        for index, tranche in enumerate(progress["tranches"], start=1):
+            if not tranche["passed"]:
+                return index, tranche
+        return None
+
+    @staticmethod
+    def _allocate_tranche_across_farmers(
+        package: Package, tranche_amount: float
+    ) -> List[Tuple[uuid.UUID, float]]:
+        assignments = list(package.package_farmers or [])
+        if not assignments:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="This package has no assigned farmers to disburse funds to.",
+            )
+        total_allocated = sum(float(pf.allocated_amount or 0.0) for pf in assignments)
+        allocations: List[Tuple[uuid.UUID, float]] = []
+        running_total = 0.0
+        for idx, pf in enumerate(assignments):
+            if idx == len(assignments) - 1:
+                share = round(tranche_amount - running_total, 2)
+            elif total_allocated > 0:
+                share = round(
+                    tranche_amount * (float(pf.allocated_amount or 0.0) / total_allocated),
+                    2,
+                )
+            else:
+                share = round(tranche_amount / len(assignments), 2)
+            running_total = round(running_total + share, 2)
+            allocations.append((pf.farmer_id, share))
+        return allocations
+
+    @staticmethod
     def _current_tranche_disbursed_amount(progress: dict) -> float:
         current_tranche = next(
             (tranche for tranche in progress["tranches"] if tranche["is_current"]),
@@ -96,6 +161,188 @@ class DisbursementService:
             and disbursement.disbursement_date is not None
         ]
         return max(dates) if dates else fallback
+
+    async def _load_package_for_tranche_ops(self, package_id: uuid.UUID) -> Package:
+        query = (
+            select(Package)
+            .options(
+                selectinload(Package.disbursements),
+                selectinload(Package.package_farmers),
+                selectinload(Package.cooperative).selectinload(User.cooperative_profile),
+            )
+            .where(Package.id == package_id)
+            .execution_options(populate_existing=True)
+        )
+        package = (await self.session.execute(query)).scalars().first()
+        if not package:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail="Package not found.",
+            )
+        return package
+
+    async def _load_milestone(self, milestone_id: uuid.UUID) -> DisbursementMilestone:
+        query = (
+            select(DisbursementMilestone)
+            .options(
+                selectinload(DisbursementMilestone.package).selectinload(
+                    Package.disbursements
+                ),
+                selectinload(DisbursementMilestone.package).selectinload(
+                    Package.package_farmers
+                ),
+                selectinload(DisbursementMilestone.cooperative).selectinload(
+                    User.cooperative_profile
+                ),
+                selectinload(DisbursementMilestone.reviewed_by),
+                selectinload(DisbursementMilestone.disbursements),
+            )
+            .where(DisbursementMilestone.id == milestone_id)
+            .execution_options(populate_existing=True)
+        )
+        milestone = (await self.session.execute(query)).scalars().first()
+        if not milestone:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail="Disbursement milestone not found.",
+            )
+        return milestone
+
+    async def _upload_milestone_evidence(
+        self, package_id: uuid.UUID, files: Optional[List[UploadFile]]
+    ) -> list[dict]:
+        uploaded: list[dict] = []
+        for file in files or []:
+            if not file or not file.filename:
+                continue
+            if file.content_type not in ALLOWED_MILESTONE_EVIDENCE_TYPES:
+                raise HTTPException(
+                    status_code=http_status.HTTP_400_BAD_REQUEST,
+                    detail="Evidence files must be PDF, JPEG, PNG, or WEBP.",
+                )
+            content = await file.read()
+            if len(content) > MAX_MILESTONE_EVIDENCE_SIZE:
+                raise HTTPException(
+                    status_code=http_status.HTTP_400_BAD_REQUEST,
+                    detail="Each evidence file must be 5MB or smaller.",
+                )
+            await file.seek(0)
+            result = await upload_kyc_document(
+                file, folder_path=f"milestones/{package_id}"
+            )
+            uploaded.append(
+                {
+                    "filename": file.filename,
+                    "url": result.get("secure_url") or "",
+                    "public_id": result.get("public_id"),
+                    "content_type": file.content_type,
+                }
+            )
+        return uploaded
+
+    async def _ensure_settlement_for_disbursement(
+        self, disbursement: Disbursement, recorded_by_id: Optional[uuid.UUID]
+    ) -> None:
+        settlement_stmt = select(Settlement).where(
+            Settlement.disbursement_id == disbursement.id
+        )
+        existing = (await self.session.execute(settlement_stmt)).scalars().first()
+        if not existing:
+            self.session.add(
+                Settlement(
+                    farmer_id=disbursement.farmer_id,
+                    package_id=disbursement.package_id,
+                    disbursement_id=disbursement.id,
+                    recorded_by_id=recorded_by_id,
+                    amount_settled=Decimal(str(disbursement.amount)),
+                    reference=f"STL-{uuid.uuid4().hex[:10].upper()}",
+                    status=SettlementStatus.ONGOING,
+                    date_settled=None,
+                )
+            )
+
+    async def _notify_package_stakeholders_disbursement(
+        self,
+        package_id: uuid.UUID,
+        package_title: str,
+        cooperative_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        title: str,
+        message: str,
+        entity_id: uuid.UUID,
+        include_admins: bool = False,
+    ) -> None:
+        investor_ids = (
+            await self.session.execute(
+                select(Investment.investor_id)
+                .where(Investment.package_id == package_id)
+                .distinct()
+            )
+        ).scalars().all()
+        recipients = set(investor_ids)
+        recipients.add(cooperative_id)
+        if include_admins:
+            admin_ids = (
+                await self.session.execute(
+                    select(User.id).where(User.role == UserRole.ADMIN)
+                )
+            ).scalars().all()
+            recipients.update(admin_ids)
+        recipients.discard(actor_id)
+        for recipient_id in recipients:
+            add_notification(
+                self.session,
+                recipient_id,
+                title,
+                message,
+                "DISBURSEMENT_STATUS",
+                actor_id=actor_id,
+                entity_type="disbursement",
+                entity_id=entity_id,
+                link=f"/disbursements/{entity_id}",
+            )
+
+    @staticmethod
+    def _serialize_milestone(milestone: DisbursementMilestone) -> MilestoneRead:
+        package = milestone.package
+        plan = build_funding_plan(float(package.fund_amount or 0.0), package.category)
+        required_conditions: List[str] = []
+        if 1 <= milestone.tranche_number <= len(plan):
+            required_conditions = list(
+                plan[milestone.tranche_number - 1].get("released_after", [])
+            )
+        evidence_items = [
+            MilestoneEvidenceItem(**item)
+            for item in (milestone.evidence or [])
+            if isinstance(item, dict) and item.get("filename") and item.get("url") is not None
+        ]
+        return MilestoneRead(
+            id=milestone.id,
+            package_id=milestone.package_id,
+            package_code=package.package_code,
+            package_title=package.title,
+            cooperative_id=milestone.cooperative_id,
+            cooperative_name=_get_cooperative_display_name(milestone.cooperative),
+            tranche_number=milestone.tranche_number,
+            tranche_name=milestone.tranche_name,
+            tranche_amount=float(milestone.tranche_amount),
+            required_conditions=required_conditions,
+            title=milestone.title,
+            description=milestone.description,
+            evidence=evidence_items,
+            status=milestone.status,
+            review_note=milestone.review_note,
+            reviewed_by_name=(
+                _get_user_display_name(milestone.reviewed_by)
+                if milestone.reviewed_by
+                else None
+            ),
+            reviewed_at=milestone.reviewed_at,
+            disbursed_at=milestone.disbursed_at,
+            disbursement_ids=[d.id for d in (milestone.disbursements or [])],
+            created_at=milestone.created_at,
+            updated_at=milestone.updated_at,
+        )
 
     @staticmethod
     async def create_auto_disbursement_on_assignment(
@@ -121,6 +368,600 @@ class DisbursementService:
         await session.commit()
         await session.refresh(disbursement)
         return disbursement
+
+    async def request_disbursement(
+        self, cooperative: User, payload: DisbursementRequestSchema
+    ) -> DisbursementRequestResponse:
+        if cooperative.role != UserRole.COOPERATIVE:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Only cooperatives can request disbursements.",
+            )
+
+        package = await self._load_package_for_tranche_ops(payload.package_id)
+        if package.cooperative_id != cooperative.id:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="You can only request disbursements for your own packages.",
+            )
+        if package.review_status != PackageReviewStatus.APPROVED:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="Package must be approved before requesting disbursements.",
+            )
+
+        progress = self._package_funding_progress(package)
+        next_info = self._next_unreleased_tranche(progress)
+        if not next_info:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="All tranches for this package have already been disbursed.",
+            )
+
+        tranche_number, tranche = next_info
+        tranche_name = tranche["tranche"]
+        tranche_amount = round(
+            float(tranche["amount"]) - float(tranche["released_amount"]), 2
+        )
+        allocations = self._allocate_tranche_across_farmers(package, tranche_amount)
+        now = datetime.now(timezone.utc)
+
+        # Tranche 1 is released automatically without requiring a milestone submission.
+        if tranche_number == 1:
+            created: List[Disbursement] = []
+            for farmer_id, farmer_share in allocations:
+                disb = Disbursement(
+                    package_id=package.id,
+                    cooperative_id=cooperative.id,
+                    farmer_id=farmer_id,
+                    recorded_by_id=cooperative.id,
+                    tranche_number=1,
+                    tranche_name=tranche_name,
+                    amount=farmer_share,
+                    disbursement_date=now,
+                    transaction_reference=f"DSB-T1-{uuid.uuid4().hex[:10].upper()}",
+                    status=DisbursementStatus.DISBURSED,
+                    notes=payload.notes or f"Automatic first tranche disbursement ({tranche_name})",
+                )
+                self.session.add(disb)
+                created.append(disb)
+
+            await self.session.flush()
+            for disb in created:
+                await self._ensure_settlement_for_disbursement(disb, cooperative.id)
+
+            await self._notify_package_stakeholders_disbursement(
+                package_id=package.id,
+                package_title=package.title,
+                cooperative_id=cooperative.id,
+                actor_id=cooperative.id,
+                title="First tranche automatically disbursed",
+                message=(
+                    f"{tranche_name} (₦{tranche_amount:,.2f}) was automatically disbursed "
+                    f"for package '{package.title}'."
+                ),
+                entity_id=created[0].id,
+                include_admins=True,
+            )
+
+            await self.session.commit()
+            refreshed_package = await self._load_package_for_tranche_ops(package.id)
+            updated_progress = self._package_funding_progress(refreshed_package)
+
+            return DisbursementRequestResponse(
+                status="success",
+                message=f"First tranche ({tranche_name}) disbursed automatically.",
+                auto_disbursed=True,
+                package_id=package.id,
+                tranche_number=1,
+                tranche_name=tranche_name,
+                tranche_amount=tranche_amount,
+                disbursement_status=DisbursementStatus.DISBURSED,
+                milestone_id=None,
+                disbursement_ids=[d.id for d in created],
+                tranches=[
+                    DisbursementTrancheSchema(**t) for t in updated_progress["tranches"]
+                ],
+            )
+
+        # Tranches 2..4 require an admin-approved milestone for this tranche.
+        milestone_stmt = (
+            select(DisbursementMilestone)
+            .where(
+                DisbursementMilestone.package_id == package.id,
+                DisbursementMilestone.tranche_number == tranche_number,
+            )
+            .order_by(DisbursementMilestone.created_at.desc())
+        )
+        latest_milestone = (
+            await self.session.execute(milestone_stmt)
+        ).scalars().first()
+
+        if not latest_milestone or latest_milestone.status == MilestoneStatus.REJECTED:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"You must submit and obtain admin approval for the milestone of "
+                    f"'{tranche_name}' before requesting this disbursement."
+                ),
+            )
+        if latest_milestone.status == MilestoneStatus.PENDING:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Your milestone for '{tranche_name}' is currently pending admin review."
+                ),
+            )
+
+        existing_request = (
+            await self.session.execute(
+                select(Disbursement).where(
+                    Disbursement.milestone_id == latest_milestone.id,
+                    Disbursement.status.in_(
+                        [DisbursementStatus.PENDING, DisbursementStatus.REVIEWING]
+                    ),
+                )
+            )
+        ).scalars().first()
+        if existing_request:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=f"A disbursement request for '{tranche_name}' is already awaiting admin release.",
+            )
+
+        requested: List[Disbursement] = []
+        for farmer_id, farmer_share in allocations:
+            disb = Disbursement(
+                package_id=package.id,
+                cooperative_id=cooperative.id,
+                farmer_id=farmer_id,
+                recorded_by_id=cooperative.id,
+                milestone_id=latest_milestone.id,
+                tranche_number=tranche_number,
+                tranche_name=tranche_name,
+                amount=farmer_share,
+                disbursement_date=now,
+                transaction_reference=f"DSB-T{tranche_number}-{uuid.uuid4().hex[:10].upper()}",
+                status=DisbursementStatus.REVIEWING,
+                notes=payload.notes or f"Tranche {tranche_number} disbursement request ({tranche_name})",
+            )
+            self.session.add(disb)
+            requested.append(disb)
+
+        await self.session.flush()
+        admin_ids = (
+            await self.session.execute(
+                select(User.id).where(User.role == UserRole.ADMIN)
+            )
+        ).scalars().all()
+        for admin_id in admin_ids:
+            add_notification(
+                self.session,
+                admin_id,
+                "Cooperative requested tranche disbursement",
+                (
+                    f"{_get_cooperative_display_name(cooperative)} requested "
+                    f"{tranche_name} (₦{tranche_amount:,.2f}) for '{package.title}'."
+                ),
+                "DISBURSEMENT_REQUESTED",
+                actor_id=cooperative.id,
+                entity_type="milestone",
+                entity_id=latest_milestone.id,
+                link=f"/disbursements/milestones/{latest_milestone.id}",
+            )
+
+        await self.session.commit()
+        return DisbursementRequestResponse(
+            status="success",
+            message=f"Disbursement request for {tranche_name} submitted for admin release.",
+            auto_disbursed=False,
+            package_id=package.id,
+            tranche_number=tranche_number,
+            tranche_name=tranche_name,
+            tranche_amount=tranche_amount,
+            disbursement_status=DisbursementStatus.REVIEWING,
+            milestone_id=latest_milestone.id,
+            disbursement_ids=[d.id for d in requested],
+            tranches=[DisbursementTrancheSchema(**t) for t in progress["tranches"]],
+        )
+
+    async def submit_milestone(
+        self,
+        cooperative: User,
+        *,
+        package_id: uuid.UUID,
+        title: str,
+        description: str,
+        tranche_number: Optional[int] = None,
+        evidence_files: Optional[List[UploadFile]] = None,
+    ) -> MilestoneRead:
+        if cooperative.role != UserRole.COOPERATIVE:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Only cooperatives can submit disbursement milestones.",
+            )
+
+        package = await self._load_package_for_tranche_ops(package_id)
+        if package.cooperative_id != cooperative.id:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="You can only submit milestones for your own packages.",
+            )
+        if package.review_status != PackageReviewStatus.APPROVED:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="Package must be approved before submitting milestones.",
+            )
+
+        progress = self._package_funding_progress(package)
+        next_info = self._next_unreleased_tranche(progress)
+        if not next_info:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="All tranches for this package have already been disbursed.",
+            )
+
+        next_tranche_number, next_tranche = next_info
+        target_tranche = tranche_number if tranche_number is not None else next_tranche_number
+
+        if target_tranche == 1:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "The first tranche is disbursed automatically and does not require "
+                    "a milestone submission."
+                ),
+            )
+        if next_tranche_number == 1:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Request and receive the first tranche disbursement before submitting "
+                    "milestones for subsequent tranches."
+                ),
+            )
+        if target_tranche != next_tranche_number:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Milestones must be submitted in order. The next eligible tranche is "
+                    f"tranche {next_tranche_number} ({next_tranche['tranche']})."
+                ),
+            )
+
+        active_existing = (
+            await self.session.execute(
+                select(DisbursementMilestone).where(
+                    DisbursementMilestone.package_id == package.id,
+                    DisbursementMilestone.tranche_number == target_tranche,
+                    DisbursementMilestone.status.in_(
+                        [MilestoneStatus.PENDING, MilestoneStatus.APPROVED]
+                    ),
+                )
+            )
+        ).scalars().first()
+        if active_existing:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=(
+                    f"A {active_existing.status.value.lower()} milestone already exists "
+                    f"for tranche {target_tranche} ({next_tranche['tranche']})."
+                ),
+            )
+
+        evidence = await self._upload_milestone_evidence(package.id, evidence_files)
+        tranche_amount = round(
+            float(next_tranche["amount"]) - float(next_tranche["released_amount"]), 2
+        )
+
+        milestone = DisbursementMilestone(
+            package_id=package.id,
+            cooperative_id=cooperative.id,
+            submitted_by_id=cooperative.id,
+            tranche_number=target_tranche,
+            tranche_name=next_tranche["tranche"],
+            tranche_amount=tranche_amount,
+            title=title.strip(),
+            description=description.strip(),
+            evidence=evidence,
+            status=MilestoneStatus.PENDING,
+        )
+        self.session.add(milestone)
+        await self.session.flush()
+
+        admin_ids = (
+            await self.session.execute(
+                select(User.id).where(User.role == UserRole.ADMIN)
+            )
+        ).scalars().all()
+        for admin_id in admin_ids:
+            add_notification(
+                self.session,
+                admin_id,
+                "Disbursement milestone submitted",
+                (
+                    f"{_get_cooperative_display_name(cooperative)} submitted milestone "
+                    f"'{milestone.title}' for {milestone.tranche_name} on '{package.title}'."
+                ),
+                "MILESTONE_SUBMITTED",
+                actor_id=cooperative.id,
+                entity_type="milestone",
+                entity_id=milestone.id,
+                link=f"/disbursements/milestones/{milestone.id}",
+            )
+
+        await self.session.commit()
+        loaded = await self._load_milestone(milestone.id)
+        return self._serialize_milestone(loaded)
+
+    async def list_milestones(
+        self,
+        user: User,
+        *,
+        package_id: Optional[uuid.UUID] = None,
+        cooperative_id: Optional[uuid.UUID] = None,
+        status_filter: Optional[MilestoneStatus] = None,
+        page: int = 1,
+        page_size: int = 10,
+    ) -> Tuple[List[MilestoneRead], int]:
+        if user.role not in {UserRole.ADMIN, UserRole.COOPERATIVE}:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Only cooperatives and admins can view disbursement milestones.",
+            )
+
+        query = select(DisbursementMilestone).options(
+            selectinload(DisbursementMilestone.package),
+            selectinload(DisbursementMilestone.cooperative).selectinload(
+                User.cooperative_profile
+            ),
+            selectinload(DisbursementMilestone.reviewed_by),
+            selectinload(DisbursementMilestone.disbursements),
+        )
+        if user.role == UserRole.COOPERATIVE:
+            query = query.where(DisbursementMilestone.cooperative_id == user.id)
+        elif cooperative_id:
+            query = query.where(DisbursementMilestone.cooperative_id == cooperative_id)
+
+        if package_id:
+            query = query.where(DisbursementMilestone.package_id == package_id)
+        if status_filter:
+            query = query.where(DisbursementMilestone.status == status_filter)
+
+        count_stmt = select(func.count()).select_from(query.subquery())
+        total = int((await self.session.execute(count_stmt)).scalar_one())
+
+        offset = (page - 1) * page_size
+        rows = (
+            await self.session.execute(
+                query.order_by(DisbursementMilestone.created_at.desc())
+                .offset(offset)
+                .limit(page_size)
+            )
+        ).scalars().all()
+
+        return [self._serialize_milestone(row) for row in rows], total
+
+    async def get_milestone_detail(
+        self, user: User, milestone_id: uuid.UUID
+    ) -> MilestoneRead:
+        if user.role not in {UserRole.ADMIN, UserRole.COOPERATIVE}:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Only cooperatives and admins can view disbursement milestones.",
+            )
+        milestone = await self._load_milestone(milestone_id)
+        if user.role == UserRole.COOPERATIVE and milestone.cooperative_id != user.id:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="You can only view milestones for your own cooperative.",
+            )
+        return self._serialize_milestone(milestone)
+
+    async def _release_milestone_funds(
+        self,
+        milestone: DisbursementMilestone,
+        admin: User,
+        notes: Optional[str] = None,
+    ) -> Tuple[List[Disbursement], float]:
+        if milestone.status != MilestoneStatus.APPROVED:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="Milestone must be approved by an admin before disbursing funds.",
+            )
+        if milestone.disbursed_at is not None:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail="Funds for this milestone tranche have already been disbursed.",
+            )
+
+        package = await self._load_package_for_tranche_ops(milestone.package_id)
+        progress = self._package_funding_progress(package)
+        next_info = self._next_unreleased_tranche(progress)
+        if not next_info:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="All tranches for this package have already been disbursed.",
+            )
+
+        next_tranche_number, next_tranche = next_info
+        if milestone.tranche_number != next_tranche_number:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Cannot disburse tranche {milestone.tranche_number} out of order. "
+                    f"Next eligible tranche is tranche {next_tranche_number} "
+                    f"({next_tranche['tranche']})."
+                ),
+            )
+
+        now = datetime.now(timezone.utc)
+        existing_rows = (
+            await self.session.execute(
+                select(Disbursement).where(
+                    Disbursement.milestone_id == milestone.id,
+                    Disbursement.status.in_(
+                        [DisbursementStatus.PENDING, DisbursementStatus.REVIEWING]
+                    ),
+                )
+            )
+        ).scalars().all()
+
+        disbursed_rows: List[Disbursement] = []
+        if existing_rows:
+            for row in existing_rows:
+                row.status = DisbursementStatus.DISBURSED
+                row.disbursement_date = now
+                row.recorded_by_id = admin.id
+                if notes:
+                    row.notes = notes
+                disbursed_rows.append(row)
+        else:
+            tranche_amount = round(
+                float(next_tranche["amount"]) - float(next_tranche["released_amount"]), 2
+            )
+            allocations = self._allocate_tranche_across_farmers(package, tranche_amount)
+            for farmer_id, farmer_share in allocations:
+                row = Disbursement(
+                    package_id=package.id,
+                    cooperative_id=milestone.cooperative_id,
+                    farmer_id=farmer_id,
+                    recorded_by_id=admin.id,
+                    milestone_id=milestone.id,
+                    tranche_number=milestone.tranche_number,
+                    tranche_name=milestone.tranche_name,
+                    amount=farmer_share,
+                    disbursement_date=now,
+                    transaction_reference=(
+                        f"DSB-T{milestone.tranche_number}-{uuid.uuid4().hex[:10].upper()}"
+                    ),
+                    status=DisbursementStatus.DISBURSED,
+                    notes=notes or f"Disbursed after milestone approval ({milestone.tranche_name})",
+                )
+                self.session.add(row)
+                disbursed_rows.append(row)
+
+        await self.session.flush()
+        for row in disbursed_rows:
+            await self._ensure_settlement_for_disbursement(row, admin.id)
+
+        milestone.disbursed_at = now
+        total_for_tranche = round(
+            sum(float(row.amount or 0.0) for row in disbursed_rows), 2
+        )
+
+        await self._notify_package_stakeholders_disbursement(
+            package_id=package.id,
+            package_title=package.title,
+            cooperative_id=milestone.cooperative_id,
+            actor_id=admin.id,
+            title="Tranche disbursement released",
+            message=(
+                f"{milestone.tranche_name} (₦{total_for_tranche:,.2f}) was disbursed "
+                f"for package '{package.title}'."
+            ),
+            entity_id=disbursed_rows[0].id,
+        )
+
+        return disbursed_rows, total_for_tranche
+
+    async def review_milestone(
+        self,
+        admin: User,
+        milestone_id: uuid.UUID,
+        payload: MilestoneReviewSchema,
+    ) -> MilestoneRead:
+        if admin.role != UserRole.ADMIN:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Admin privileges required.",
+            )
+        milestone = await self._load_milestone(milestone_id)
+        if milestone.status != MilestoneStatus.PENDING:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=f"Milestone has already been {milestone.status.value.lower()}.",
+            )
+
+        now = datetime.now(timezone.utc)
+        milestone.status = (
+            MilestoneStatus.APPROVED if payload.approved else MilestoneStatus.REJECTED
+        )
+        milestone.review_note = payload.note
+        milestone.reviewed_by_id = admin.id
+        milestone.reviewed_at = now
+
+        if not payload.approved:
+            for disb in milestone.disbursements or []:
+                if disb.status in {
+                    DisbursementStatus.PENDING,
+                    DisbursementStatus.REVIEWING,
+                }:
+                    disb.status = DisbursementStatus.REJECTED
+                    disb.recorded_by_id = admin.id
+                    if payload.note:
+                        disb.notes = payload.note
+
+        decision = "approved" if payload.approved else "rejected"
+        add_notification(
+            self.session,
+            milestone.cooperative_id,
+            f"Disbursement milestone {decision}",
+            (
+                f"Your milestone '{milestone.title}' for {milestone.tranche_name} on "
+                f"'{milestone.package.title}' was {decision}."
+                + (f" Note: {payload.note}" if payload.note else "")
+            ),
+            "MILESTONE_REVIEWED",
+            actor_id=admin.id,
+            entity_type="milestone",
+            entity_id=milestone.id,
+            link=f"/disbursements/milestones/{milestone.id}",
+        )
+
+        if payload.approved and payload.disburse_now:
+            await self._release_milestone_funds(milestone, admin, notes=payload.note)
+
+        await self.session.commit()
+        refreshed = await self._load_milestone(milestone.id)
+        return self._serialize_milestone(refreshed)
+
+    async def disburse_approved_milestone(
+        self,
+        admin: User,
+        milestone_id: uuid.UUID,
+        notes: Optional[str] = None,
+    ) -> MilestoneDisburseResponse:
+        if admin.role != UserRole.ADMIN:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Admin privileges required.",
+            )
+        milestone = await self._load_milestone(milestone_id)
+        disbursed_rows, total_for_tranche = await self._release_milestone_funds(
+            milestone, admin, notes=notes
+        )
+        await self.session.commit()
+
+        refreshed_milestone = await self._load_milestone(milestone.id)
+        refreshed_package = await self._load_package_for_tranche_ops(
+            milestone.package_id
+        )
+        updated_progress = self._package_funding_progress(refreshed_package)
+
+        return MilestoneDisburseResponse(
+            status="success",
+            message=(
+                f"Disbursed {milestone.tranche_name} "
+                f"(₦{total_for_tranche:,.2f}) successfully."
+            ),
+            milestone=self._serialize_milestone(refreshed_milestone),
+            disbursement_ids=[row.id for row in disbursed_rows],
+            total_disbursed_for_tranche=total_for_tranche,
+            tranches=[
+                DisbursementTrancheSchema(**t) for t in updated_progress["tranches"]
+            ],
+        )
 
     async def get_metrics(self, cooperative_id: uuid.UUID) -> DisbursementMetricsResponse:
         now = datetime.now(timezone.utc)
@@ -218,7 +1059,7 @@ class DisbursementService:
 
     async def get_disbursements(
         self,
-        cooperative_id: uuid.UUID,
+        cooperative_id: Optional[uuid.UUID],
         search: Optional[str] = None,
         package_type: Optional[str] = None,
         status: Optional[DisbursementStatus] = None,
@@ -236,8 +1077,9 @@ class DisbursementService:
             )
             .join(Farmer, Disbursement.farmer_id == Farmer.id)
             .join(Package, Disbursement.package_id == Package.id)
-            .where(Disbursement.cooperative_id == cooperative_id)
         )
+        if cooperative_id is not None:
+            query = query.where(Disbursement.cooperative_id == cooperative_id)
 
         if search and search.strip():
             term = f"%{search.strip()}%"
@@ -305,12 +1147,15 @@ class DisbursementService:
                     status=disbursement.status,
                     transaction_reference=disbursement.transaction_reference,
                     notes=disbursement.notes,
+                    tranche_number=disbursement.tranche_number,
+                    tranche_name=disbursement.tranche_name,
+                    milestone_id=disbursement.milestone_id,
                 )
             )
         return items, total
 
     async def get_disbursement_detail(
-        self, disbursement_id: uuid.UUID, cooperative_id: uuid.UUID
+        self, disbursement_id: uuid.UUID, cooperative_id: Optional[uuid.UUID]
     ) -> DisbursementDetailResponse:
         query = (
             select(Disbursement)
@@ -320,11 +1165,10 @@ class DisbursementService:
                 selectinload(Disbursement.package).selectinload(Package.package_farmers),
                 selectinload(Disbursement.recorded_by),
             )
-            .where(
-                Disbursement.id == disbursement_id,
-                Disbursement.cooperative_id == cooperative_id,
-            )
+            .where(Disbursement.id == disbursement_id)
         )
+        if cooperative_id is not None:
+            query = query.where(Disbursement.cooperative_id == cooperative_id)
         result = await self.session.execute(query)
         disbursement = result.scalars().first()
 
@@ -359,6 +1203,9 @@ class DisbursementService:
             recorded_by_name=_get_user_display_name(disbursement.recorded_by),
             transaction_reference=disbursement.transaction_reference,
             notes=disbursement.notes,
+            tranche_number=disbursement.tranche_number,
+            tranche_name=disbursement.tranche_name,
+            milestone_id=disbursement.milestone_id,
             tranches=[
                 DisbursementTrancheSchema(**tranche)
                 for tranche in progress["tranches"]
@@ -378,6 +1225,22 @@ class DisbursementService:
         if not disbursement:
             raise ValueError("Disbursement record not found.")
 
+        if (
+            payload.status == DisbursementStatus.DISBURSED
+            and disbursement.tranche_number
+            and disbursement.tranche_number >= 2
+        ):
+            milestone = (
+                await self.session.get(DisbursementMilestone, disbursement.milestone_id)
+                if disbursement.milestone_id
+                else None
+            )
+            if not milestone or milestone.status != MilestoneStatus.APPROVED:
+                raise HTTPException(
+                    status_code=http_status.HTTP_400_BAD_REQUEST,
+                    detail="Milestone must be approved before disbursing this tranche.",
+                )
+
         previous_status = disbursement.status
         disbursement.status = payload.status
         disbursement.recorded_by_id = admin_user.id
@@ -385,52 +1248,33 @@ class DisbursementService:
             disbursement.notes = payload.notes
 
         if payload.status == DisbursementStatus.DISBURSED:
-            disbursement.disbursement_date = datetime.now(timezone.utc)
+            now = datetime.now(timezone.utc)
+            disbursement.disbursement_date = now
+            await self._ensure_settlement_for_disbursement(disbursement, admin_user.id)
 
-            # Check if Settlement already exists for this disbursement
-            settlement_stmt = select(Settlement).where(
-                Settlement.disbursement_id == disbursement.id
-            )
-            existing_settlement = (await self.session.execute(settlement_stmt)).scalars().first()
-
-            if not existing_settlement:
-                # Auto-create Settlement entry
-                settlement = Settlement(
-                    farmer_id=disbursement.farmer_id,
-                    package_id=disbursement.package_id,
-                    disbursement_id=disbursement.id,
-                    recorded_by_id=admin_user.id,
-                    amount_settled=Decimal(str(disbursement.amount)),
-                    reference=f"STL-{uuid.uuid4().hex[:10].upper()}",
-                    status=SettlementStatus.ONGOING,
-                    date_settled=None,
+            if disbursement.milestone_id:
+                milestone = await self.session.get(
+                    DisbursementMilestone, disbursement.milestone_id
                 )
-                self.session.add(settlement)
+                if milestone and milestone.disbursed_at is None:
+                    milestone.disbursed_at = now
 
         if previous_status != payload.status:
             package_title = await self.session.scalar(
                 select(Package.title).where(Package.id == disbursement.package_id)
             )
-            investor_ids = (await self.session.execute(
-                select(Investment.investor_id)
-                .where(Investment.package_id == disbursement.package_id)
-                .distinct()
-            )).scalars().all()
-            recipients = set(investor_ids)
-            recipients.add(disbursement.cooperative_id)
-            recipients.discard(admin_user.id)
-            for recipient_id in recipients:
-                add_notification(
-                    self.session,
-                    recipient_id,
-                    "Farmer disbursement updated",
-                    f"A disbursement for package '{package_title or 'your package'}' is now {payload.status.value.title()}.",
-                    "DISBURSEMENT_STATUS",
-                    actor_id=admin_user.id,
-                    entity_type="disbursement",
-                    entity_id=disbursement.id,
-                    link=f"/disbursements/{disbursement.id}",
-                )
+            await self._notify_package_stakeholders_disbursement(
+                package_id=disbursement.package_id,
+                package_title=package_title or "your package",
+                cooperative_id=disbursement.cooperative_id,
+                actor_id=admin_user.id,
+                title="Farmer disbursement updated",
+                message=(
+                    f"A disbursement for package '{package_title or 'your package'}' "
+                    f"is now {payload.status.value.title()}."
+                ),
+                entity_id=disbursement.id,
+            )
 
         await self.session.commit()
         await self.session.refresh(disbursement)

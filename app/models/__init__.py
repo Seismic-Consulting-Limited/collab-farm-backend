@@ -11,7 +11,12 @@ from app.models.package_model import (
 )
 from app.models.profile_model import CooperativeProfile, GroupProfile, IndividualProfile
 from app.models.user_model import OAuthAccount, User
-from app.models.disbursement_model import Disbursement
+from app.models.disbursement_model import (
+    Disbursement,
+    DisbursementMilestone,
+    DisbursementStatus,
+    MilestoneStatus,
+)
 from app.models.complaint_model import (
     Complaint,
     ComplaintAction,
@@ -37,6 +42,9 @@ __all__ = [
     "PackageCategory",
     "FarmerPackageStatus",
     "Disbursement",
+    "DisbursementMilestone",
+    "DisbursementStatus",
+    "MilestoneStatus",
     "Complaint",
     "ComplaintMessage",
     "ComplaintAction",

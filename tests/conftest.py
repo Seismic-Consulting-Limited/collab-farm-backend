@@ -123,6 +123,10 @@ async def async_client(
             side_effect=_fake_upload_kyc,
         ),
         patch(
+            "app.services.disbursement_service.upload_kyc_document",
+            side_effect=_fake_upload_kyc,
+        ),
+        patch(
             "app.utils.cloudinary.upload_kyc_document",
             side_effect=_fake_upload_kyc,
         ),

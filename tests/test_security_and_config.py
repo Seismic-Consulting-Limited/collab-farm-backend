@@ -115,6 +115,7 @@ class TestSecurityAndConfig(unittest.IsolatedAsyncioTestCase):
             "wallets",
             "transactions",
             "disbursements",
+            "disbursement_milestones",
             "settlements",
             "complaints",
             "complaint_messages",

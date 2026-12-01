@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field
-from app.models.disbursement_model import DisbursementStatus
+from app.models.disbursement_model import DisbursementStatus, MilestoneStatus
 
 
 class FarmerSummarySchema(BaseModel):
@@ -59,6 +59,9 @@ class DisbursementListItemResponse(BaseModel):
     status: DisbursementStatus
     transaction_reference: str
     notes: Optional[str] = None
+    tranche_number: Optional[int] = None
+    tranche_name: Optional[str] = None
+    milestone_id: Optional[uuid.UUID] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -73,11 +76,12 @@ class DisbursementDetailResponse(BaseModel):
     recorded_by_name: str
     transaction_reference: str
     notes: Optional[str] = None
+    tranche_number: Optional[int] = None
+    tranche_name: Optional[str] = None
+    milestone_id: Optional[uuid.UUID] = None
     tranches: List[DisbursementTrancheSchema] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
-
-
 
 
 class DisbursementPaginatedResponse(BaseModel):
@@ -90,3 +94,81 @@ class DisbursementPaginatedResponse(BaseModel):
 class DisbursementStatusUpdateSchema(BaseModel):
     status: DisbursementStatus
     notes: Optional[str] = None
+
+
+class MilestoneEvidenceItem(BaseModel):
+    filename: str
+    url: str
+    public_id: Optional[str] = None
+    content_type: Optional[str] = None
+
+
+class DisbursementRequestSchema(BaseModel):
+    package_id: uuid.UUID
+    notes: Optional[str] = Field(default=None, max_length=2000)
+
+
+class DisbursementRequestResponse(BaseModel):
+    status: str
+    message: str
+    auto_disbursed: bool
+    package_id: uuid.UUID
+    tranche_number: int
+    tranche_name: str
+    tranche_amount: float
+    disbursement_status: DisbursementStatus
+    milestone_id: Optional[uuid.UUID] = None
+    disbursement_ids: List[uuid.UUID] = Field(default_factory=list)
+    tranches: List[DisbursementTrancheSchema] = Field(default_factory=list)
+
+
+class MilestoneReviewSchema(BaseModel):
+    approved: bool
+    note: Optional[str] = Field(default=None, max_length=2000)
+    disburse_now: bool = False
+
+
+class MilestoneDisburseSchema(BaseModel):
+    notes: Optional[str] = Field(default=None, max_length=2000)
+
+
+class MilestoneRead(BaseModel):
+    id: uuid.UUID
+    package_id: uuid.UUID
+    package_code: str
+    package_title: str
+    cooperative_id: uuid.UUID
+    cooperative_name: Optional[str] = None
+    tranche_number: int
+    tranche_name: str
+    tranche_amount: float
+    required_conditions: List[str] = Field(default_factory=list)
+    title: str
+    description: str
+    evidence: List[MilestoneEvidenceItem] = Field(default_factory=list)
+    status: MilestoneStatus
+    review_note: Optional[str] = None
+    reviewed_by_name: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+    disbursed_at: Optional[datetime] = None
+    disbursement_ids: List[uuid.UUID] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class MilestonePaginatedResponse(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    items: List[MilestoneRead]
+
+
+class MilestoneDisburseResponse(BaseModel):
+    status: str
+    message: str
+    milestone: MilestoneRead
+    disbursement_ids: List[uuid.UUID] = Field(default_factory=list)
+    total_disbursed_for_tranche: float
+    tranches: List[DisbursementTrancheSchema] = Field(default_factory=list)
