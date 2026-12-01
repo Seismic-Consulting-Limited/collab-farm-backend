@@ -64,8 +64,10 @@ class TestModelsAndUtils(unittest.TestCase):
     def test_package_and_farmer_status_enums_reconciled(self):
         self.assertEqual(PackageStatus.PENDING.value, "PENDING")
         self.assertEqual(PackageStatus.ACTIVE.value, "ACTIVE")
+        self.assertEqual(PackageStatus.CLOSED.value, "CLOSED")
         self.assertEqual(PackageStatus.DISBURSED.value, "DISBURSED")
         self.assertEqual(PackageStatus.COMPLETED.value, "COMPLETED")
+        self.assertEqual(PackageCurrentStatus.CLOSED.value, "CLOSED")
 
         self.assertEqual(FarmerPackageStatus.PENDING.value, "PENDING")
         self.assertEqual(FarmerPackageStatus.ACTIVE.value, "ACTIVE")
@@ -109,6 +111,12 @@ class TestModelsAndUtils(unittest.TestCase):
                 PackageStatus.ACTIVE, PackageReviewStatus.APPROVED
             ),
             PackageCurrentStatus.APPROVED,
+        )
+        self.assertEqual(
+            PackageService._current_status(
+                PackageStatus.CLOSED, PackageReviewStatus.APPROVED
+            ),
+            PackageCurrentStatus.CLOSED,
         )
         self.assertEqual(
             PackageService._current_status(

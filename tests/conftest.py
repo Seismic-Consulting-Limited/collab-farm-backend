@@ -1,5 +1,5 @@
 import uuid
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import AsyncGenerator
 from unittest.mock import AsyncMock, patch
 
@@ -211,14 +211,18 @@ async def create_farmer_in_db(
 
 
 def build_package_payload(farmer_id: uuid.UUID, **overrides) -> dict:
+    today = datetime.now(timezone.utc).date()
+    funding_closes = today + timedelta(days=30)
+    start_dt = today + timedelta(days=40)
+    end_dt = today + timedelta(days=220)
     payload = {
         "title": "Kaduna Ginger Cycle 2026",
         "package_type": PackageType.STARTER.value,
         "category": PackageCategory.CROP_FARMING.value,
         "fund_amount": 500000.0,
-        "start_date": "2026-06-01",
-        "end_date": "2026-12-01",
-        "funding_closes_on": "2026-05-25",
+        "start_date": start_dt.isoformat(),
+        "end_date": end_dt.isoformat(),
+        "funding_closes_on": funding_closes.isoformat(),
         "minimum_funding_target": 250000.0,
         "maximum_investment": 500000.0,
         "minimum_investment": 100000.0,

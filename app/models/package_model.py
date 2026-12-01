@@ -38,6 +38,7 @@ class PackageCategory(str, Enum):
 class PackageStatus(str, Enum):
     PENDING = "PENDING"
     ACTIVE = "ACTIVE"
+    CLOSED = "CLOSED"
     DISBURSED = "DISBURSED"
     COMPLETED = "COMPLETED"
 
@@ -54,6 +55,7 @@ class PackageCurrentStatus(str, Enum):
     PENDING_COOPERATIVE = "PENDING_COOPERATIVE"
     REJECTED = "REJECTED"
     APPROVED = "APPROVED"
+    CLOSED = "CLOSED"
     ONGOING = "ONGOING"
     COMPLETED = "COMPLETED"
 

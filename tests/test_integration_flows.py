@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -8,9 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.disbursement_model import Disbursement, DisbursementStatus
 from app.models.notification_model import Notification
-from app.models.package_model import PackageReviewStatus, PackageStatus
+from app.models.package_model import Package, PackageReviewStatus, PackageStatus
 from app.models.settlement_model import Settlement, SettlementStatus
 from app.models.user_model import User, UserRole, VerificationStatus
+from app.models.wallet_model import Wallet
 from app.services import wallet_service
 from tests.conftest import (
     build_package_payload,
@@ -666,3 +668,173 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
         "SETTLEMENT_RECEIPT_REVIEWED",
     }.issubset(notif_types)
     assert admin.id is not None
+
+
+@pytest.mark.asyncio
+async def test_expired_funding_date_closes_package_visible_but_blocks_investment(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    await create_user_in_db(
+        db_session, email="admin.close@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.close@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    investor = await create_user_in_db(
+        db_session,
+        email="inv.close@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer = await create_farmer_in_db(db_session, cooperative_id=coop.id)
+
+    db_session.add(
+        Wallet(
+            user_id=investor.id,
+            available_balance=1000000.0,
+            locked_funds=0.0,
+            actively_distributed=0.0,
+        )
+    )
+    await db_session.commit()
+
+    admin_hdrs = await login_headers(async_client, "admin.close@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.close@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.close@collabfarm.com")
+
+    today = datetime.now(timezone.utc).date()
+
+    # 1. Create open package (future funding_closes_on) & approve -> ACTIVE
+    open_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer.id,
+            title="Open Maize Package",
+            funding_closes_on=(today + timedelta(days=15)).isoformat(),
+            start_date=(today + timedelta(days=20)).isoformat(),
+            end_date=(today + timedelta(days=200)).isoformat(),
+        ),
+    )
+    assert open_res.status_code == 201, open_res.text
+    open_pkg_id = open_res.json()["id"]
+    await async_client.patch(
+        f"/admin/packages/{open_pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+
+    # 2. Create package whose funding date will pass after approval
+    expired_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer.id,
+            title="Expired Rice Package",
+            funding_closes_on=(today + timedelta(days=5)).isoformat(),
+            start_date=(today + timedelta(days=15)).isoformat(),
+            end_date=(today + timedelta(days=195)).isoformat(),
+        ),
+    )
+    assert expired_res.status_code == 201, expired_res.text
+    expired_pkg_id = expired_res.json()["id"]
+    await async_client.patch(
+        f"/admin/packages/{expired_pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+
+    # Simulate funding_closes_on passing (yesterday) while status is still ACTIVE in DB
+    expired_pkg = await db_session.get(Package, uuid.UUID(expired_pkg_id))
+    assert expired_pkg.status == PackageStatus.ACTIVE
+    expired_pkg.funding_closes_on = today - timedelta(days=1)
+    await db_session.commit()
+
+    # 3. Create package approved AFTER its funding_closes_on already passed -> immediately CLOSED
+    late_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer.id,
+            title="Late Approved Package",
+            funding_closes_on=(today - timedelta(days=2)).isoformat(),
+            start_date=(today + timedelta(days=10)).isoformat(),
+            end_date=(today + timedelta(days=190)).isoformat(),
+        ),
+    )
+    assert late_res.status_code == 201, late_res.text
+    late_pkg_id = late_res.json()["id"]
+    late_approve = await async_client.patch(
+        f"/admin/packages/{late_pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+    assert late_approve.status_code == 200, late_approve.text
+    assert late_approve.json()["status"] == "CLOSED"
+    assert late_approve.json()["current_status"] == "CLOSED"
+
+    # 4. Investor lists packages -> sees BOTH open and closed packages
+    list_res = await async_client.get("/packages/", headers=inv_hdrs)
+    assert list_res.status_code == 200, list_res.text
+    by_id = {item["id"]: item for item in list_res.json()}
+    assert open_pkg_id in by_id
+    assert expired_pkg_id in by_id
+    assert late_pkg_id in by_id
+    assert by_id[open_pkg_id]["status"] == "ACTIVE"
+    assert by_id[open_pkg_id]["current_status"] == "APPROVED"
+    assert by_id[expired_pkg_id]["status"] == "CLOSED"
+    assert by_id[expired_pkg_id]["current_status"] == "CLOSED"
+    assert by_id[late_pkg_id]["status"] == "CLOSED"
+
+    # Status filter works for CLOSED vs ACTIVE
+    closed_only = await async_client.get(
+        "/packages/", params={"status_filter": "CLOSED"}, headers=inv_hdrs
+    )
+    assert {item["id"] for item in closed_only.json()} == {expired_pkg_id, late_pkg_id}
+
+    open_only = await async_client.get(
+        "/packages/", params={"status_filter": "ACTIVE"}, headers=inv_hdrs
+    )
+    assert {item["id"] for item in open_only.json()} == {open_pkg_id}
+
+    # 5. Investor can inspect a CLOSED package's detail page
+    detail_closed = await async_client.get(
+        f"/packages/{expired_pkg_id}", headers=inv_hdrs
+    )
+    assert detail_closed.status_code == 200, detail_closed.text
+    assert detail_closed.json()["status"] == "CLOSED"
+    assert detail_closed.json()["current_status"] == "CLOSED"
+
+    # 6. Investor CANNOT invest in CLOSED packages (400), wallet remains unchanged
+    blocked_invest = await async_client.post(
+        f"/investments/{expired_pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 500000.0},
+    )
+    assert blocked_invest.status_code == 400
+    assert "closed" in blocked_invest.json()["detail"].lower()
+
+    blocked_late = await async_client.post(
+        f"/investments/{late_pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 500000.0},
+    )
+    assert blocked_late.status_code == 400
+    assert "closed" in blocked_late.json()["detail"].lower()
+
+    # 7. Investor CAN still invest in the OPEN package
+    ok_invest = await async_client.post(
+        f"/investments/{open_pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 500000.0},
+    )
+    assert ok_invest.status_code == 201, ok_invest.text
+
+    wallet_after = await async_client.get("/wallet/overview", headers=inv_hdrs)
+    assert float(wallet_after.json()["available_balance"]) == 500000.0
+    assert float(wallet_after.json()["locked_funds"]) == 500000.0
+

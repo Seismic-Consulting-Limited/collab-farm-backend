@@ -23,6 +23,7 @@ from app.models.wallet_model import (
     Wallet,
 )
 from app.utils.settlement_dates import package_settlement_date
+from app.services.package_service import PackageService
 from app.schemas.investors_investment_schema import (
     InvestmentCreateRequest,
     InvestmentResponse,
@@ -232,7 +233,9 @@ class InvestmentService:
         self._verify_investor_role(user)
         investor_id = user.id
 
-        # --- 1. Fetch & Validate Package ---
+        # --- 1. Sync expired funding windows & Fetch Package ---
+        await PackageService.close_expired_packages(self.db, package_id=package_id)
+
         package_stmt = (
             select(Package)
             .options(selectinload(Package.disbursements))
@@ -241,27 +244,29 @@ class InvestmentService:
         package_res = await self.db.execute(package_stmt)
         package = package_res.unique().scalar_one_or_none()
 
-        if not package:
+        if not package or package.review_status != PackageReviewStatus.APPROVED:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Investment package not found.",
             )
 
+        today = datetime.now(timezone.utc).date()
         if (
-            package.review_status != PackageReviewStatus.APPROVED
-            or package.status != PackageStatus.ACTIVE
+            package.status == PackageStatus.CLOSED
+            or (package.funding_closes_on and package.funding_closes_on < today)
         ):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Investment package not found.",
-            )
-
-        pkg_status = getattr(package, "status", None)
-        status_str = pkg_status.value if hasattr(pkg_status, "value") else str(pkg_status or "")
-        if status_str.upper() in ["CLOSED", "COMPLETED", "INACTIVE"]:
+            if package.status == PackageStatus.ACTIVE:
+                package.status = PackageStatus.CLOSED
+                await self.db.commit()
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="This investment package is currently closed for funding.",
+            )
+
+        if package.status != PackageStatus.ACTIVE:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This investment package is not open for funding.",
             )
 
         minimum_amount = float(package.fund_amount or 0.0)

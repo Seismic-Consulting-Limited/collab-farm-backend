@@ -1,10 +1,10 @@
 import calendar
 import math
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import List, Optional
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -52,8 +52,43 @@ def _add_months(value: date, months: int) -> date:
 
 
 class PackageService:
+    INVESTOR_VISIBLE_STATUSES = (PackageStatus.ACTIVE, PackageStatus.CLOSED)
+
     def __init__(self, db: AsyncSession):
         self.db = db
+
+    @staticmethod
+    def _approved_status_for_package(
+        package: Package, today: Optional[date] = None
+    ) -> PackageStatus:
+        cutoff = today or datetime.now(timezone.utc).date()
+        if package.funding_closes_on and package.funding_closes_on < cutoff:
+            return PackageStatus.CLOSED
+        return PackageStatus.ACTIVE
+
+    @staticmethod
+    async def close_expired_packages(
+        db: AsyncSession,
+        *,
+        package_id: Optional[uuid.UUID] = None,
+        today: Optional[date] = None,
+    ) -> int:
+        """Transition ACTIVE packages whose funding_closes_on date has passed to CLOSED."""
+        cutoff = today or datetime.now(timezone.utc).date()
+        stmt = (
+            update(Package)
+            .where(
+                Package.status == PackageStatus.ACTIVE,
+                Package.funding_closes_on < cutoff,
+            )
+            .values(status=PackageStatus.CLOSED)
+        )
+        if package_id is not None:
+            stmt = stmt.where(Package.id == package_id)
+        result = await db.execute(stmt)
+        if result.rowcount:
+            await db.commit()
+        return result.rowcount or 0
 
     @staticmethod
     def _current_status(
@@ -70,6 +105,8 @@ class PackageService:
             return PackageCurrentStatus.UNDER_REVIEW
         if package_status == PackageStatus.ACTIVE:
             return PackageCurrentStatus.APPROVED
+        if package_status == PackageStatus.CLOSED:
+            return PackageCurrentStatus.CLOSED
         if package_status == PackageStatus.DISBURSED:
             return PackageCurrentStatus.ONGOING
         return PackageCurrentStatus.COMPLETED
@@ -221,7 +258,7 @@ class PackageService:
         package.review_note = payload.note
         if payload.action == PackageAdminAction.APPROVE:
             package.review_status = PackageReviewStatus.APPROVED
-            package.status = PackageStatus.ACTIVE
+            package.status = self._approved_status_for_package(package)
             package.proposed_changes = None
         elif payload.action == PackageAdminAction.REJECT:
             package.review_status = PackageReviewStatus.REJECTED
@@ -280,7 +317,7 @@ class PackageService:
             changes = PackageCreate.model_validate(package.proposed_changes)
             await self._apply_package_changes(package, changes, user)
             package.review_status = PackageReviewStatus.APPROVED
-            package.status = PackageStatus.ACTIVE
+            package.status = self._approved_status_for_package(package)
             package.proposed_changes = None
             if payload.note:
                 package.cooperative_note = payload.note
@@ -524,6 +561,8 @@ class PackageService:
         status_filter: Optional[PackageStatus] = None,
         cooperative_id: Optional[uuid.UUID] = None,
     ) -> List[PackageRead]:
+        await self.close_expired_packages(self.db)
+
         query = (
             select(Package)
             .options(
@@ -539,7 +578,7 @@ class PackageService:
         elif user.role == UserRole.INVESTOR:
             query = query.where(
                 Package.review_status == PackageReviewStatus.APPROVED,
-                Package.status == PackageStatus.ACTIVE,
+                Package.status.in_(self.INVESTOR_VISIBLE_STATUSES),
             )
         elif cooperative_id:
             query = query.where(Package.cooperative_id == cooperative_id)
@@ -616,6 +655,8 @@ class PackageService:
     async def get_package_details(
         self, user: User, package_id: uuid.UUID
     ) -> PackageDetailRead:
+        await self.close_expired_packages(self.db, package_id=package_id)
+
         query = (
             select(Package)
             .options(
@@ -645,7 +686,7 @@ class PackageService:
             user.role == UserRole.INVESTOR
             and (
                 package.review_status != PackageReviewStatus.APPROVED
-                or package.status != PackageStatus.ACTIVE
+                or package.status not in self.INVESTOR_VISIBLE_STATUSES
             )
         ):
             raise HTTPException(
