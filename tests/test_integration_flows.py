@@ -1219,3 +1219,167 @@ async def test_cooperative_tranche_disbursement_and_milestone_approval_lifecycle
     assert metrics_res.json()["total_disbursed"] == 1000000.0
 
 
+@pytest.mark.asyncio
+async def test_admin_milestone_approval_router_flow(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    await create_user_in_db(
+        db_session,
+        email="admin.msq@collabfarm.com",
+        role=UserRole.ADMIN,
+        first_name="Chidi",
+        last_name="Admin",
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.msq@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        first_name="Zainab",
+        last_name="Coop",
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_user_in_db(
+        db_session,
+        email="inv.msq@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Suleiman Musa", nin="33333333333"
+    )
+
+    admin_hdrs = await login_headers(async_client, "admin.msq@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.msq@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.msq@collabfarm.com")
+
+    # Setup approved package and auto-disburse T1
+    pkg_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(farmer.id, title="Benue Soybeans Package", fund_amount=500000.0),
+    )
+    pkg_id = pkg_res.json()["id"]
+    await async_client.patch(
+        f"/admin/packages/{pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+    t1_res = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id},
+    )
+    assert t1_res.status_code == 201
+
+    # Cooperative submits Tranche 2 milestone
+    ms_res = await async_client.post(
+        "/disbursements/milestones",
+        headers=coop_hdrs,
+        data={
+            "package_id": pkg_id,
+            "title": "Planting Phase Evidence",
+            "description": "Seeds delivered and planted across all plots.",
+        },
+        files={"evidence": ("planting.jpg", b"\xff\xd8\xff mock jpg", "image/jpeg")},
+    )
+    assert ms_res.status_code == 201, ms_res.text
+    ms_id = ms_res.json()["id"]
+
+    # Non-admins cannot access /admin/milestones endpoints (403)
+    for hdrs in (coop_hdrs, inv_hdrs):
+        assert (await async_client.get("/admin/milestones/pending", headers=hdrs)).status_code == 403
+        assert (
+            await async_client.patch(
+                f"/admin/milestones/{ms_id}/review",
+                headers=hdrs,
+                json={"approved": True},
+            )
+        ).status_code == 403
+        assert (
+            await async_client.post(f"/admin/milestones/{ms_id}/disburse", headers=hdrs)
+        ).status_code == 403
+
+    # Admin inspects pending queue and detail
+    pending_res = await async_client.get("/admin/milestones/pending", headers=admin_hdrs)
+    assert pending_res.status_code == 200, pending_res.text
+    assert pending_res.json()["total"] == 1
+    assert pending_res.json()["total_pages"] == 1
+    item = pending_res.json()["items"][0]
+    assert item["id"] == ms_id
+    assert item["is_approved"] is False
+    assert item["is_disbursed"] is False
+    assert item["submitted_by_name"] == "Zainab Coop"
+
+    detail_res = await async_client.get(f"/admin/milestones/{ms_id}", headers=admin_hdrs)
+    assert detail_res.status_code == 200
+    assert detail_res.json()["tranche_number"] == 2
+    assert len(detail_res.json()["evidence"]) == 1
+
+    # Validation: rejecting without a note -> 422; rejecting with disburse_now=True -> 422
+    assert (
+        await async_client.patch(
+            f"/admin/milestones/{ms_id}/review",
+            headers=admin_hdrs,
+            json={"approved": False},
+        )
+    ).status_code == 422
+    assert (
+        await async_client.patch(
+            f"/admin/milestones/{ms_id}/review",
+            headers=admin_hdrs,
+            json={"approved": False, "note": "Missing receipt", "disburse_now": True},
+        )
+    ).status_code == 422
+
+    # Admin rejects with note -> removed from pending queue, disburse blocked (400)
+    rej_res = await async_client.patch(
+        f"/admin/milestones/{ms_id}/review",
+        headers=admin_hdrs,
+        json={"approved": False, "note": "Need GPS coordinates on photos"},
+    )
+    assert rej_res.status_code == 200
+    assert rej_res.json()["status"] == "REJECTED"
+    assert rej_res.json()["is_approved"] is False
+    assert rej_res.json()["reviewed_by_name"] == "Chidi Admin"
+    assert (await async_client.get("/admin/milestones/pending", headers=admin_hdrs)).json()["total"] == 0
+    assert (
+        await async_client.post(f"/admin/milestones/{ms_id}/disburse", headers=admin_hdrs)
+    ).status_code == 400
+
+    # Cooperative resubmits -> Admin approves -> Admin disburses next tranche
+    ms_retry = await async_client.post(
+        "/disbursements/milestones",
+        headers=coop_hdrs,
+        data={
+            "package_id": pkg_id,
+            "title": "Planting Phase Evidence (GPS Verified)",
+            "description": "Updated photos with GPS tags and signed delivery note.",
+        },
+    )
+    assert ms_retry.status_code == 201
+    ms2_id = ms_retry.json()["id"]
+
+    approve_res = await async_client.patch(
+        f"/admin/milestones/{ms2_id}/review",
+        headers=admin_hdrs,
+        json={"approved": True, "note": "GPS and receipts verified"},
+    )
+    assert approve_res.status_code == 200, approve_res.text
+    assert approve_res.json()["status"] == "APPROVED"
+    assert approve_res.json()["is_approved"] is True
+    assert approve_res.json()["is_disbursed"] is False
+
+    disburse_res = await async_client.post(
+        f"/admin/milestones/{ms2_id}/disburse",
+        headers=admin_hdrs,
+        json={"notes": "Released T2 via bank transfer"},
+    )
+    assert disburse_res.status_code == 200, disburse_res.text
+    assert disburse_res.json()["milestone"]["is_disbursed"] is True
+    assert disburse_res.json()["total_disbursed_for_tranche"] == 150000.0
+    assert disburse_res.json()["tranches"][1]["passed"] is True
+    assert disburse_res.json()["tranches"][2]["is_current"] is True
+
+
+

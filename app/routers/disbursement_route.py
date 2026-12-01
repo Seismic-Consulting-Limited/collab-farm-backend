@@ -1,3 +1,4 @@
+import math
 import uuid
 from datetime import datetime
 from typing import List, Optional
@@ -108,6 +109,7 @@ async def list_disbursement_milestones(
         total=total,
         page=page,
         page_size=page_size,
+        total_pages=math.ceil(total / page_size) if total else 0,
         items=items,
     )
 

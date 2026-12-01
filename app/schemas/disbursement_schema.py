@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from typing import List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.models.disbursement_model import DisbursementStatus, MilestoneStatus
 
 
@@ -127,6 +127,14 @@ class MilestoneReviewSchema(BaseModel):
     note: Optional[str] = Field(default=None, max_length=2000)
     disburse_now: bool = False
 
+    @model_validator(mode="after")
+    def validate_review_payload(self):
+        if not self.approved and not (self.note and self.note.strip()):
+            raise ValueError("A review note is required when rejecting a milestone.")
+        if not self.approved and self.disburse_now:
+            raise ValueError("Cannot disburse funds when rejecting a milestone.")
+        return self
+
 
 class MilestoneDisburseSchema(BaseModel):
     notes: Optional[str] = Field(default=None, max_length=2000)
@@ -147,6 +155,9 @@ class MilestoneRead(BaseModel):
     description: str
     evidence: List[MilestoneEvidenceItem] = Field(default_factory=list)
     status: MilestoneStatus
+    is_approved: bool = False
+    is_disbursed: bool = False
+    submitted_by_name: Optional[str] = None
     review_note: Optional[str] = None
     reviewed_by_name: Optional[str] = None
     reviewed_at: Optional[datetime] = None
@@ -162,6 +173,7 @@ class MilestonePaginatedResponse(BaseModel):
     total: int
     page: int
     page_size: int
+    total_pages: int = 0
     items: List[MilestoneRead]
 
 

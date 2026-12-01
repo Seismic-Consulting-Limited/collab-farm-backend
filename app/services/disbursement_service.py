@@ -194,6 +194,7 @@ class DisbursementService:
                 selectinload(DisbursementMilestone.cooperative).selectinload(
                     User.cooperative_profile
                 ),
+                selectinload(DisbursementMilestone.submitted_by),
                 selectinload(DisbursementMilestone.reviewed_by),
                 selectinload(DisbursementMilestone.disbursements),
             )
@@ -331,6 +332,13 @@ class DisbursementService:
             description=milestone.description,
             evidence=evidence_items,
             status=milestone.status,
+            is_approved=milestone.status == MilestoneStatus.APPROVED,
+            is_disbursed=milestone.disbursed_at is not None,
+            submitted_by_name=(
+                _get_user_display_name(milestone.submitted_by)
+                if milestone.submitted_by
+                else None
+            ),
             review_note=milestone.review_note,
             reviewed_by_name=(
                 _get_user_display_name(milestone.reviewed_by)
@@ -547,7 +555,7 @@ class DisbursementService:
                 actor_id=cooperative.id,
                 entity_type="milestone",
                 entity_id=latest_milestone.id,
-                link=f"/disbursements/milestones/{latest_milestone.id}",
+                link=f"/admin/milestones/{latest_milestone.id}",
             )
 
         await self.session.commit()
@@ -687,7 +695,7 @@ class DisbursementService:
                 actor_id=cooperative.id,
                 entity_type="milestone",
                 entity_id=milestone.id,
-                link=f"/disbursements/milestones/{milestone.id}",
+                link=f"/admin/milestones/{milestone.id}",
             )
 
         await self.session.commit()
@@ -715,6 +723,7 @@ class DisbursementService:
             selectinload(DisbursementMilestone.cooperative).selectinload(
                 User.cooperative_profile
             ),
+            selectinload(DisbursementMilestone.submitted_by),
             selectinload(DisbursementMilestone.reviewed_by),
             selectinload(DisbursementMilestone.disbursements),
         )
