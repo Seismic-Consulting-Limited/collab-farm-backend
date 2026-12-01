@@ -41,8 +41,11 @@ class SettlementListItemResponse(BaseModel):
     amount_to_be_settled: Decimal
     category: str
     settlement_due_date: Optional[date]
+    date_settled: Optional[datetime] = None
     status: SettlementStatus
     reference: str
+    return_reported_at: Optional[datetime] = None
+    receipt_verified: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -68,7 +71,10 @@ class SettlementDetailResponse(BaseModel):
     investors: List[InvestorSettlementSchema]
     return_reported_at: Optional[datetime] = None
     return_note: Optional[str] = None
+    returned_by_name: Optional[str] = None
     review_note: Optional[str] = None
+    receipt_verified: bool = False
+    receipt_verified_by_name: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 

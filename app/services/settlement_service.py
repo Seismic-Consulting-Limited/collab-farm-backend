@@ -7,8 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.settlement_model import Settlement, SettlementStatus
+from app.models.disbursement_model import Disbursement, DisbursementStatus
 from app.models.farmer_model import Farmer
-from app.models.package_model import Package
+from app.models.package_model import Package, PackageStatus
 from app.models.cooperative_investment_model import Investment, InvestmentStatus
 from app.models.user_model import User, UserRole
 from app.utils.settlement_dates import package_settlement_date
@@ -79,6 +80,16 @@ class SettlementService:
             return SettlementStatus.ONGOING
         return settlement.status
 
+    @staticmethod
+    def _calculate_growth_pct(current: Decimal, previous: Decimal) -> float:
+        curr_val = float(current or 0)
+        prev_val = float(previous or 0)
+        if prev_val > 0:
+            return round(((curr_val - prev_val) / prev_val) * 100.0, 2)
+        if curr_val > 0:
+            return 100.0
+        return 0.0
+
     @classmethod
     def _list_item(cls, settlement: Settlement) -> SettlementListItemResponse:
         package = settlement.package
@@ -99,8 +110,14 @@ class SettlementService:
             amount_to_be_settled=cls._amount_due(settlement),
             category=str(getattr(package.category, "value", package.category)),
             settlement_due_date=cls._settlement_due_date(settlement),
+            date_settled=settlement.date_settled,
             status=cls._display_status(settlement),
             reference=settlement.reference,
+            return_reported_at=settlement.return_reported_at,
+            receipt_verified=(
+                settlement.status == SettlementStatus.SETTLED
+                and settlement.receipt_verified_by_id is not None
+            ),
         )
 
     @classmethod
@@ -116,8 +133,9 @@ class SettlementService:
             str(cls._net_settlement_percentage(package))
         ) / Decimal("100")
         investors = []
+        include_repaid = settlement.status == SettlementStatus.SETTLED
         for investment in package.investments:
-            if investment.status == InvestmentStatus.REPAID:
+            if not include_repaid and investment.status == InvestmentStatus.REPAID:
                 continue
             amount_due = (
                 Decimal(str(investment.amount or 0)) * farmer_share * net_multiplier
@@ -224,6 +242,7 @@ class SettlementService:
         await session.refresh(settlement)
         return settlement
 
+    @staticmethod
     def _get_user_display_name(user: Optional[User]) -> str:
         if not user:
             return "System Automated"
@@ -233,6 +252,14 @@ class SettlementService:
         full_name = f"{first} {last}".strip()
 
         return full_name if full_name else getattr(user, "email", "Admin User")
+
+    @staticmethod
+    def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
 
     def _settlement_query(self, user: User):
         self._assert_settlement_role(user)
@@ -254,20 +281,47 @@ class SettlementService:
     async def get_metrics(self, user: User) -> SettlementMetricsResponse:
         now = datetime.now(timezone.utc)
         first_day_this_month = now.replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0)
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+        if first_day_this_month.month == 1:
+            first_day_last_month = first_day_this_month.replace(
+                year=first_day_this_month.year - 1, month=12
+            )
+        else:
+            first_day_last_month = first_day_this_month.replace(
+                month=first_day_this_month.month - 1
+            )
+
         settlements = (await self.session.execute(
             self._settlement_query(user)
         )).scalars().unique().all()
         settled = [row for row in settlements if row.status == SettlementStatus.SETTLED]
         pending = [row for row in settlements if row.status != SettlementStatus.SETTLED]
         total_settled = sum((self._amount_due(row) for row in settled), Decimal("0.00"))
+        prior_total_settled = sum(
+            (
+                self._amount_due(row)
+                for row in settled
+                if (dt := self._as_utc(row.date_settled)) and dt < first_day_this_month
+            ),
+            Decimal("0.00"),
+        )
         pending_amount = sum((self._amount_due(row) for row in pending), Decimal("0.00"))
         pending_count = len(pending)
         this_month_amount = sum(
             (
                 self._amount_due(row)
                 for row in settled
-                if row.date_settled and row.date_settled >= first_day_this_month
+                if (dt := self._as_utc(row.date_settled)) and dt >= first_day_this_month
+            ),
+            Decimal("0.00"),
+        )
+        last_month_amount = sum(
+            (
+                self._amount_due(row)
+                for row in settled
+                if (dt := self._as_utc(row.date_settled))
+                and first_day_last_month <= dt < first_day_this_month
             ),
             Decimal("0.00"),
         )
@@ -275,11 +329,15 @@ class SettlementService:
 
         return SettlementMetricsResponse(
             total_settled=total_settled,
-            total_settled_growth_pct=12.0,  # Calculated against prior month window
+            total_settled_growth_pct=self._calculate_growth_pct(
+                total_settled, prior_total_settled
+            ),
             pending_settlement_amount=pending_amount,
             pending_settlement_count=pending_count,
             this_month_amount=this_month_amount,
-            this_month_growth_pct=18.0,
+            this_month_growth_pct=self._calculate_growth_pct(
+                this_month_amount, last_month_amount
+            ),
             total_settlements_count=total_count,
         )
 
@@ -433,6 +491,8 @@ class SettlementService:
                 .selectinload(Package.investments)
                 .selectinload(Investment.investor),
                 selectinload(Settlement.recorded_by),
+                selectinload(Settlement.returned_by),
+                selectinload(Settlement.receipt_verified_by),
                 selectinload(Settlement.disbursement),
             )
             .where(Settlement.id == settlement_id)
@@ -485,7 +545,21 @@ class SettlementService:
             investors=self._investor_settlements(settlement),
             return_reported_at=settlement.return_reported_at,
             return_note=settlement.return_note,
+            returned_by_name=(
+                self._get_user_display_name(settlement.returned_by)
+                if settlement.returned_by
+                else None
+            ),
             review_note=settlement.review_note,
+            receipt_verified=(
+                settlement.status == SettlementStatus.SETTLED
+                and settlement.receipt_verified_by_id is not None
+            ),
+            receipt_verified_by_name=(
+                self._get_user_display_name(settlement.receipt_verified_by)
+                if settlement.receipt_verified_by
+                else None
+            ),
         )
 
     async def report_return(
@@ -557,7 +631,11 @@ class SettlementService:
             from fastapi import HTTPException, status
 
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can verify receipt.")
-        query = select(Settlement).options(selectinload(Settlement.package)).where(
+        query = select(Settlement).options(
+            selectinload(Settlement.package).selectinload(Package.disbursements),
+            selectinload(Settlement.package).selectinload(Package.investments),
+            selectinload(Settlement.disbursement),
+        ).where(
             Settlement.id == settlement_id
         )
         settlement = (await self.session.execute(query)).scalars().first()
@@ -574,6 +652,34 @@ class SettlementService:
             settlement.date_settled = datetime.now(timezone.utc)
             settlement.receipt_verified_by_id = actor.id
             settlement.recorded_by_id = actor.id
+
+            # Mark the linked disbursement as COMPLETED once its repayment is verified.
+            if settlement.disbursement and settlement.disbursement.status == DisbursementStatus.DISBURSED:
+                settlement.disbursement.status = DisbursementStatus.COMPLETED
+
+            # If the full package has been disbursed and every settlement is now SETTLED,
+            # complete the package and mark its investments REPAID.
+            await self.session.flush()
+            package = settlement.package
+            released_total = sum(
+                float(d.amount or 0.0)
+                for d in (package.disbursements or [])
+                if d.status in {DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED}
+            )
+            package_settlements = (
+                await self.session.execute(
+                    select(Settlement).where(Settlement.package_id == package.id)
+                )
+            ).scalars().all()
+            if (
+                package_settlements
+                and released_total + 0.01 >= float(package.fund_amount or 0.0)
+                and all(s.status == SettlementStatus.SETTLED for s in package_settlements)
+            ):
+                package.status = PackageStatus.COMPLETED
+                for inv in package.investments or []:
+                    if inv.status != InvestmentStatus.REPAID:
+                        inv.status = InvestmentStatus.REPAID
         else:
             settlement.status = SettlementStatus.REJECTED
             settlement.date_settled = None

@@ -617,14 +617,39 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     )
     assert premature_confirm.status_code == 409
 
-    # 5. Cooperative reports returned funds -> REVIEWING
+    # 5. Cooperative reports returned funds -> REVIEWING (even via legacy /status with SETTLED!)
     report_res = await async_client.patch(
-        f"/settlements/{settlement.id}/return",
+        f"/settlements/{settlement.id}/status",
         headers=coop_hdrs,
-        json={"note": "Harvest proceeds remitted via NIP ref #9941"},
+        json={"status": "SETTLED", "note": "Harvest proceeds remitted via NIP ref #9941"},
     )
     assert report_res.status_code == 200, report_res.text
     assert report_res.json()["new_status"] == "REVIEWING"
+
+    # Cooperative CANNOT self-confirm receipt (403)
+    coop_confirm = await async_client.patch(
+        f"/settlements/{settlement.id}/confirm-receipt",
+        headers=coop_hdrs,
+        json={"received": True, "note": "Self approve attempt"},
+    )
+    assert coop_confirm.status_code == 403
+
+    # Admin sees settlement in dedicated pending-verification queue
+    pending_queue = await async_client.get(
+        "/settlements/pending-verification", headers=admin_hdrs
+    )
+    assert pending_queue.status_code == 200, pending_queue.text
+    assert pending_queue.json()["total"] == 1
+    assert pending_queue.json()["items"][0]["id"] == str(settlement.id)
+    assert pending_queue.json()["items"][0]["receipt_verified"] is False
+
+    # Rejecting receipt without a reason note is blocked (422)
+    reject_no_note = await async_client.patch(
+        f"/settlements/{settlement.id}/confirm-receipt",
+        headers=admin_hdrs,
+        json={"received": False},
+    )
+    assert reject_no_note.status_code == 422
 
     # 6. Admin rejects receipt first (e.g., bank credit pending) -> REJECTED
     reject_res = await async_client.patch(
@@ -634,6 +659,7 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     )
     assert reject_res.status_code == 200
     assert reject_res.json()["new_status"] == "REJECTED"
+    assert reject_res.json()["receipt_verified"] is False
 
     # 7. Cooperative re-reports return -> REVIEWING, then Admin confirms -> SETTLED
     re_report = await async_client.patch(
@@ -643,6 +669,7 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     )
     assert re_report.status_code == 200
     assert re_report.json()["new_status"] == "REVIEWING"
+    assert re_report.json()["receipt_verified"] is False
 
     confirm_res = await async_client.patch(
         f"/settlements/{settlement.id}/confirm-receipt",
@@ -651,14 +678,52 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     )
     assert confirm_res.status_code == 200, confirm_res.text
     assert confirm_res.json()["new_status"] == "SETTLED"
+    assert confirm_res.json()["receipt_verified"] is True
+    assert confirm_res.json()["date_settled"] is not None
 
-    # Verify settlement detail & notifications persisted cleanly
+    # Pending-verification queue is now empty
+    pending_after = await async_client.get(
+        "/settlements/pending-verification", headers=admin_hdrs
+    )
+    assert pending_after.status_code == 200
+    assert pending_after.json()["total"] == 0
+
+    # Verify settlement detail exposes receipt verification metadata & settled investors
     detail_res = await async_client.get(
         f"/settlements/{settlement.id}", headers=admin_hdrs
     )
     assert detail_res.status_code == 200, detail_res.text
-    assert detail_res.json()["status"] == "SETTLED"
-    assert detail_res.json()["date_settled"] is not None
+    detail_body = detail_res.json()
+    assert detail_body["status"] == "SETTLED"
+    assert detail_body["date_settled"] is not None
+    assert detail_body["receipt_verified"] is True
+    assert detail_body["returned_by_name"] is not None
+    assert detail_body["receipt_verified_by_name"] is not None
+    assert len(detail_body["investors"]) == 1
+
+    # Verify settlement cascades: disbursement -> COMPLETED, package -> COMPLETED, investment -> REPAID
+    from app.models.cooperative_investment_model import Investment, InvestmentStatus
+
+    disb_id = disbursement.id
+    admin_id = admin.id
+    db_session.expire_all()
+    refreshed_disb = await db_session.get(Disbursement, disb_id)
+    refreshed_pkg = await db_session.get(Package, pkg_id)
+    refreshed_inv = (
+        await db_session.execute(
+            select(Investment).where(Investment.package_id == pkg_id)
+        )
+    ).scalar_one()
+    assert refreshed_disb.status == DisbursementStatus.COMPLETED
+    assert refreshed_pkg.status == PackageStatus.COMPLETED
+    assert refreshed_inv.status == InvestmentStatus.REPAID
+
+    # Verify settlement metrics compute real period growth (100% from 0 prior)
+    stl_metrics = await async_client.get("/settlements/metrics", headers=admin_hdrs)
+    assert stl_metrics.status_code == 200, stl_metrics.text
+    assert float(stl_metrics.json()["total_settled"]) > 0
+    assert stl_metrics.json()["total_settled_growth_pct"] == 100.0
+    assert stl_metrics.json()["this_month_growth_pct"] == 100.0
 
     all_notifs = (await db_session.execute(select(Notification))).scalars().all()
     notif_types = {n.notification_type for n in all_notifs}
@@ -667,7 +732,7 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
         "SETTLEMENT_RETURN_REPORTED",
         "SETTLEMENT_RECEIPT_REVIEWED",
     }.issubset(notif_types)
-    assert admin.id is not None
+    assert admin_id is not None
 
 
 @pytest.mark.asyncio

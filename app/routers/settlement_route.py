@@ -17,7 +17,7 @@ from app.schemas.settlement_schema import (
     LegacySettlementStatusUpdateSchema,
 )
 from app.services.settlement_service import SettlementService
-from app.users import current_active_user
+from app.users import cooperative_write_access, current_active_user, current_admin_user
 
 router = APIRouter(prefix="/settlements", tags=["Settlements Management"])
 
@@ -98,6 +98,36 @@ async def list_package_settlements(
 
 
 @router.get(
+    "/pending-verification",
+    response_model=SettlementPaginatedResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def list_settlements_pending_verification(
+    search: Optional[str] = Query(
+        None, description="Search farmer, package title, or reference"
+    ),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    admin: User = Depends(current_admin_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Admin queue of cooperative-reported settlements awaiting receipt approval & verification."""
+    items, total = await SettlementService(session).get_settlements(
+        search=search,
+        user=admin,
+        status=SettlementStatus.REVIEWING,
+        page=page,
+        page_size=page_size,
+    )
+    return SettlementPaginatedResponse(
+        total=total,
+        page=page,
+        page_size=page_size,
+        items=items,
+    )
+
+
+@router.get(
     "/{settlement_id}",
     response_model=SettlementDetailResponse,
     status_code=status.HTTP_200_OK,
@@ -123,14 +153,19 @@ async def get_settlement_detail(
 async def report_settlement_return(
     settlement_id: uuid.UUID,
     payload: SettlementReturnReportSchema,
-    user: User = Depends(current_active_user),
+    user: User = Depends(cooperative_write_access),
     session: AsyncSession = Depends(get_async_session),
 ):
     try:
         updated = await SettlementService(session).report_return(
             settlement_id, payload, actor=user
         )
-        return {"status": "success", "new_status": updated.status}
+        return {
+            "status": "success",
+            "message": "Settlement return reported. Awaiting admin receipt confirmation and verification.",
+            "new_status": updated.status,
+            "receipt_verified": False,
+        }
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
@@ -143,14 +178,25 @@ async def report_settlement_return(
 async def confirm_settlement_receipt(
     settlement_id: uuid.UUID,
     payload: SettlementReceiptReviewSchema,
-    user: User = Depends(current_active_user),
+    admin: User = Depends(current_admin_user),
     session: AsyncSession = Depends(get_async_session),
 ):
     try:
         updated = await SettlementService(session).review_return_receipt(
-            settlement_id, payload, actor=user
+            settlement_id, payload, actor=admin
         )
-        return {"status": "success", "new_status": updated.status}
+        verified = updated.status == SettlementStatus.SETTLED
+        return {
+            "status": "success",
+            "message": (
+                "Receipt approved and settlement verified as SETTLED."
+                if verified
+                else "Settlement receipt rejected. Cooperative has been notified."
+            ),
+            "new_status": updated.status,
+            "receipt_verified": verified,
+            "date_settled": updated.date_settled,
+        }
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(e)
@@ -161,7 +207,7 @@ async def confirm_settlement_receipt(
 async def update_settlement_status_compat(
     settlement_id: uuid.UUID,
     payload: LegacySettlementStatusUpdateSchema,
-    user: User = Depends(current_active_user),
+    user: User = Depends(cooperative_write_access),
     session: AsyncSession = Depends(get_async_session),
 ):
     """Compatibility endpoint that preserves the receipt-verification workflow."""
