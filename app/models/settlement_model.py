@@ -41,6 +41,9 @@ class Settlement(Base):
     receipt_verified_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+    investors_paid_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
 
     amount_settled: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     reference: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
@@ -59,6 +62,9 @@ class Settlement(Base):
     date_settled: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    investors_paid_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
@@ -74,3 +80,4 @@ class Settlement(Base):
     recorded_by = relationship("User", foreign_keys=[recorded_by_id])
     returned_by = relationship("User", foreign_keys=[returned_by_id])
     receipt_verified_by = relationship("User", foreign_keys=[receipt_verified_by_id])
+    investors_paid_by = relationship("User", foreign_keys=[investors_paid_by_id])

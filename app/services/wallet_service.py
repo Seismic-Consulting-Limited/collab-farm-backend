@@ -233,6 +233,19 @@ class WalletService:
             for package_id, investor_amount in investor_funding.items()
             if total_invested_by_package.get(package_id, 0.0) > 0
         )
+
+        settled_total = float(
+            (
+                await self.session.execute(
+                    select(func.coalesce(func.sum(Transaction.amount), 0.0)).where(
+                        Transaction.wallet_id == wallet.id,
+                        Transaction.type == TransactionType.RETURN,
+                        Transaction.status == TransactionStatus.COMPLETED,
+                    )
+                )
+            ).scalar_one()
+        )
+        wallet.settled_funds = round(settled_total, 2)
         return wallet
 
     async def get_transactions(

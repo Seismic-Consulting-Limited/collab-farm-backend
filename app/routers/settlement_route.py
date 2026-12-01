@@ -8,7 +8,9 @@ from app.db import get_async_session
 from app.models.settlement_model import SettlementStatus
 from app.models.user_model import User
 from app.schemas.settlement_schema import (
+    PackageInvestorPayoutResponse,
     SettlementDetailResponse,
+    SettlementInvestorPayoutResponse,
     SettlementMetricsResponse,
     SettlementPaginatedResponse,
     PackageSettlementPaginatedResponse,
@@ -128,6 +130,53 @@ async def list_settlements_pending_verification(
 
 
 @router.get(
+    "/ready-for-investor-payout",
+    response_model=SettlementPaginatedResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def list_settlements_ready_for_investor_payout(
+    search: Optional[str] = Query(
+        None, description="Search farmer, package title, or reference"
+    ),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    admin: User = Depends(current_admin_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Admin queue of verified settlements ready to be credited back to investors' wallets."""
+    items, total = await SettlementService(
+        session
+    ).get_settlements_ready_for_investor_payout(
+        admin=admin,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+    return SettlementPaginatedResponse(
+        total=total,
+        page=page,
+        page_size=page_size,
+        items=items,
+    )
+
+
+@router.post(
+    "/packages/{package_id}/pay-investors",
+    response_model=PackageInvestorPayoutResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def pay_investors_for_package_settlements(
+    package_id: uuid.UUID,
+    admin: User = Depends(current_admin_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Credit investors' wallets (principal + interest) for all verified unpaid settlements on a package."""
+    return await SettlementService(session).pay_investors_for_package(
+        package_id=package_id, admin=admin
+    )
+
+
+@router.get(
     "/{settlement_id}",
     response_model=SettlementDetailResponse,
     status_code=status.HTTP_200_OK,
@@ -195,8 +244,33 @@ async def confirm_settlement_receipt(
             ),
             "new_status": updated.status,
             "receipt_verified": verified,
+            "investors_paid": updated.investors_paid_at is not None,
             "date_settled": updated.date_settled,
         }
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(e)
+        )
+
+
+@router.post(
+    "/{settlement_id}/pay-investors",
+    response_model=SettlementInvestorPayoutResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def pay_investors_from_verified_settlement(
+    settlement_id: uuid.UUID,
+    admin: User = Depends(current_admin_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """
+    Send verified settlement funds (principal + net investor interest) back into
+    investors' wallets as withdrawable settled funds.
+    """
+    try:
+        return await SettlementService(session).pay_investors_for_settlement(
+            settlement_id=settlement_id, admin=admin
+        )
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(e)

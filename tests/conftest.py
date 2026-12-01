@@ -172,6 +172,18 @@ async def async_client(
             "app.utils.paystack.initiate_paystack_transfer",
             side_effect=_fake_initiate_transfer,
         ),
+        patch(
+            "app.services.wallet_service.resolve_account_number",
+            side_effect=_fake_resolve_account,
+        ),
+        patch(
+            "app.services.wallet_service.create_transfer_recipient",
+            side_effect=_fake_create_recipient,
+        ),
+        patch(
+            "app.services.wallet_service.initiate_paystack_transfer",
+            side_effect=_fake_initiate_transfer,
+        ),
     ):
         transport = httpx.ASGITransport(app=app_module.app)
         async with httpx.AsyncClient(

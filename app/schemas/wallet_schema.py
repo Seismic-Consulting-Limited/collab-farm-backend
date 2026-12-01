@@ -11,6 +11,7 @@ class WalletOverviewResponse(BaseModel):
     available_balance: float
     locked_funds: float
     actively_distributed: float
+    settled_funds: float = 0.0
 
     model_config = ConfigDict(from_attributes=True)
 

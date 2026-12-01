@@ -610,13 +610,19 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     ).scalar_one()
     assert settlement.status == SettlementStatus.ONGOING
 
-    # 4. Admin cannot confirm receipt before cooperative reports return (409)
+    # 4. Admin cannot confirm receipt or pay investors before cooperative reports return
     premature_confirm = await async_client.patch(
         f"/settlements/{settlement.id}/confirm-receipt",
         headers=admin_hdrs,
         json={"received": True, "note": "Too early"},
     )
     assert premature_confirm.status_code == 409
+
+    premature_pay = await async_client.post(
+        f"/settlements/{settlement.id}/pay-investors",
+        headers=admin_hdrs,
+    )
+    assert premature_pay.status_code == 400
 
     # 5. Cooperative reports returned funds -> REVIEWING (even via legacy /status with SETTLED!)
     report_res = await async_client.patch(
@@ -680,16 +686,86 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     assert confirm_res.status_code == 200, confirm_res.text
     assert confirm_res.json()["new_status"] == "SETTLED"
     assert confirm_res.json()["receipt_verified"] is True
+    assert confirm_res.json()["investors_paid"] is False
     assert confirm_res.json()["date_settled"] is not None
 
-    # Pending-verification queue is now empty
+    # Pending-verification queue is now empty, while ready-for-investor-payout has this settlement
     pending_after = await async_client.get(
         "/settlements/pending-verification", headers=admin_hdrs
     )
     assert pending_after.status_code == 200
     assert pending_after.json()["total"] == 0
 
-    # Verify settlement detail exposes receipt verification metadata & settled investors
+    ready_queue = await async_client.get(
+        "/settlements/ready-for-investor-payout", headers=admin_hdrs
+    )
+    assert ready_queue.status_code == 200, ready_queue.text
+    assert ready_queue.json()["total"] == 1
+    assert ready_queue.json()["items"][0]["id"] == str(settlement.id)
+    assert ready_queue.json()["items"][0]["investors_paid"] is False
+
+    # 8. Admin sends verified settlement funds (principal + 15% net interest = 575,000 NGN) back to investor wallet
+    # Non-admins cannot trigger payout (403)
+    assert (
+        await async_client.post(
+            f"/settlements/{settlement.id}/pay-investors", headers=coop_hdrs
+        )
+    ).status_code == 403
+
+    pay_res = await async_client.post(
+        f"/settlements/{settlement.id}/pay-investors",
+        headers=admin_hdrs,
+    )
+    assert pay_res.status_code == 200, pay_res.text
+    pay_body = pay_res.json()
+    assert pay_body["investors_paid_count"] == 1
+    assert float(pay_body["total_principal_paid"]) == 500000.0
+    assert float(pay_body["total_interest_paid"]) == 75000.0
+    assert float(pay_body["total_paid_to_investors"]) == 575000.0
+    assert float(pay_body["payouts"][0]["new_available_balance"]) == 575000.0
+
+    # Double-paying the same settlement is blocked (409)
+    dup_pay = await async_client.post(
+        f"/settlements/{settlement.id}/pay-investors",
+        headers=admin_hdrs,
+    )
+    assert dup_pay.status_code == 409
+
+    # Ready-for-investor-payout queue is now empty
+    ready_after = await async_client.get(
+        "/settlements/ready-for-investor-payout", headers=admin_hdrs
+    )
+    assert ready_after.status_code == 200
+    assert ready_after.json()["total"] == 0
+
+    # Investor wallet now holds 575,000 NGN as settled & withdrawable available_balance, locked_funds = 0
+    inv_wallet = await async_client.get("/wallet/overview", headers=inv_hdrs)
+    assert inv_wallet.status_code == 200, inv_wallet.text
+    assert float(inv_wallet.json()["available_balance"]) == 575000.0
+    assert float(inv_wallet.json()["locked_funds"]) == 0.0
+    assert float(inv_wallet.json()["settled_funds"]) == 575000.0
+
+    # Investor sees the Return transaction in their wallet ledger
+    inv_txs = await async_client.get("/wallet/transactions", headers=inv_hdrs)
+    assert any(
+        tx["type"] == "Return" and float(tx["amount"]) == 575000.0
+        for tx in inv_txs.json()
+    )
+
+    # Investor can immediately withdraw their settled funds (principal + interest) via Paystack
+    withdraw_res = await async_client.post(
+        "/wallet/withdraw",
+        headers=inv_hdrs,
+        json={
+            "amount": 575000.0,
+            "bank_code": "058",
+            "account_number": "0123456789",
+        },
+    )
+    assert withdraw_res.status_code == 200, withdraw_res.text
+    assert float(withdraw_res.json()["new_balance"]) == 0.0
+
+    # Verify settlement detail exposes receipt verification + investor payout metadata
     detail_res = await async_client.get(
         f"/settlements/{settlement.id}", headers=admin_hdrs
     )
@@ -698,8 +774,11 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     assert detail_body["status"] == "SETTLED"
     assert detail_body["date_settled"] is not None
     assert detail_body["receipt_verified"] is True
+    assert detail_body["investors_paid"] is True
+    assert detail_body["investors_paid_at"] is not None
     assert detail_body["returned_by_name"] is not None
     assert detail_body["receipt_verified_by_name"] is not None
+    assert detail_body["investors_paid_by_name"] is not None
     assert len(detail_body["investors"]) == 1
 
     # Verify settlement cascades: disbursement -> COMPLETED, package -> COMPLETED, investment -> REPAID
@@ -732,6 +811,7 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
         "DISBURSEMENT_STATUS",
         "SETTLEMENT_RETURN_REPORTED",
         "SETTLEMENT_RECEIPT_REVIEWED",
+        "SETTLEMENT_PAYOUT_CREDITED",
     }.issubset(notif_types)
     assert admin_id is not None
 
