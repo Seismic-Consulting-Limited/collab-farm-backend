@@ -98,6 +98,12 @@ class TestDisbursementService(unittest.IsolatedAsyncioTestCase):
         disb_res = MagicMock()
         disb_res.scalars.return_value.first.return_value = disbursement
 
+        sibling_res = MagicMock()
+        sibling_res.scalars.return_value.all.return_value = [disbursement]
+
+        coop_res = MagicMock()
+        coop_res.unique.return_value.scalars.return_value.first.return_value = None
+
         no_settlement_res = MagicMock()
         no_settlement_res.scalars.return_value.first.return_value = None
 
@@ -106,7 +112,13 @@ class TestDisbursementService(unittest.IsolatedAsyncioTestCase):
 
         session = AsyncMock()
         session.add = MagicMock()
-        session.execute.side_effect = [disb_res, no_settlement_res, investors_res]
+        session.execute.side_effect = [
+            disb_res,
+            sibling_res,
+            coop_res,
+            no_settlement_res,
+            investors_res,
+        ]
         session.scalar.return_value = "Ogun Cassava Package"
 
         admin = SimpleNamespace(id=admin_id)
@@ -115,7 +127,11 @@ class TestDisbursementService(unittest.IsolatedAsyncioTestCase):
             notes="Tranche 1 released",
         )
 
-        updated = await DisbursementService(session).update_status(
+        service = DisbursementService(session)
+        service._get_wallet_balances = AsyncMock(
+            return_value={"available_balance": 500000.0}
+        )
+        updated = await service.update_status(
             disbursement_id=disbursement_id,
             payload=payload,
             admin_user=admin,

@@ -2539,6 +2539,208 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     assert float(return_txs[0]["amount"]) == 345000.0
 
 
+@pytest.mark.asyncio
+async def test_patch_disbursement_status_disburses_all_sibling_rows_and_heals_partial_milestone(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    from datetime import datetime, timezone
+    from app.models.disbursement_model import DisbursementMilestone
+    from app.models.wallet_model import Wallet
+
+    await create_user_in_db(
+        db_session, email="admin.heal@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.heal@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop.id,
+        cooperative_name="Heal Test Coop",
+        account_number="0123456789",
+        bank_name="Access Bank",
+        account_name="Heal Test Coop Account",
+    )
+    investor = await create_user_in_db(
+        db_session,
+        email="inv.heal@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer_a = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Farmer One", nin="66666666661"
+    )
+    farmer_b = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Farmer Two", nin="66666666662"
+    )
+
+    admin_hdrs = await login_headers(async_client, "admin.heal@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.heal@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.heal@collabfarm.com")
+
+    # 1. Create 100,000 NGN package (2 farmers: 50k each), approve & fund
+    pkg_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer_a.id,
+            title="New Farm Package",
+            fund_amount=100000.0,
+            minimum_funding_target=50000.0,
+            maximum_investment=100000.0,
+            minimum_investment=50000.0,
+            farmers=[
+                {"farmer_id": str(farmer_a.id), "allocated_amount": 50000.0},
+                {"farmer_id": str(farmer_b.id), "allocated_amount": 50000.0},
+            ],
+        ),
+    )
+    assert pkg_res.status_code == 201, pkg_res.text
+    pkg_id = pkg_res.json()["id"]
+    await async_client.patch(
+        f"/admin/packages/{pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+    db_session.add(
+        Wallet(
+            user_id=investor.id,
+            available_balance=100000.0,
+            locked_funds=0.0,
+            actively_distributed=0.0,
+        )
+    )
+    await db_session.commit()
+    assert (
+        await async_client.post(
+            f"/investments/{pkg_id}", headers=inv_hdrs, json={"amount": 100000.0}
+        )
+    ).status_code == 201
+
+    # 2. Request Tranche 1 (30k) -> disbursed cleanly; Submit Tranche 2 milestone (30k = 15k + 15k) & approve
+    assert (
+        await async_client.post(
+            "/disbursements/request", headers=coop_hdrs, json={"package_id": pkg_id}
+        )
+    ).status_code == 201
+
+    ms2_res = await async_client.post(
+        "/disbursements/milestones",
+        headers=coop_hdrs,
+        data={
+            "package_id": pkg_id,
+            "title": "Tranche 2 Evidence",
+            "description": "Ready for tranche 2",
+        },
+    )
+    assert ms2_res.status_code == 201
+    ms2_id = ms2_res.json()["id"]
+    assert (
+        await async_client.patch(
+            f"/admin/milestones/{ms2_id}/review",
+            headers=admin_hdrs,
+            json={"approved": True, "disburse_now": False},
+        )
+    ).status_code == 200
+
+    # 3. Admin approves via PATCH /disbursements/{grouped_id}/status -> MUST disburse BOTH farmers (30k total) & persist DISBURSED!
+    pre_list = await async_client.get("/disbursements", headers=admin_hdrs)
+    assert pre_list.json()["items"][0]["status"] == "REVIEWING"
+    grouped_id = pre_list.json()["items"][0]["id"]
+
+    patch_res = await async_client.patch(
+        f"/disbursements/{grouped_id}/status",
+        headers=admin_hdrs,
+        json={"status": "DISBURSED", "notes": "Approved via Disbursements table"},
+    )
+    assert patch_res.status_code == 200, patch_res.text
+    assert patch_res.json()["new_status"] == "DISBURSED"
+    assert "DisbursementStatus." not in patch_res.json()["message"]
+
+    post_list = await async_client.get("/disbursements", headers=admin_hdrs)
+    assert post_list.json()["items"][0]["status"] == "DISBURSED"
+    assert post_list.json()["items"][0]["current_amount_disbursed"] == 60000.0
+    assert post_list.json()["items"][0]["pending_amount"] == 0.0
+
+    post_detail = await async_client.get(
+        f"/disbursements/{grouped_id}", headers=admin_hdrs
+    )
+    assert post_detail.json()["status"] == "DISBURSED"
+    assert all(tx["status"] == "DISBURSED" for tx in post_detail.json()["transactions"])
+
+    wallet_ov = await async_client.get(
+        "/admin/disbursements/wallet/overview", headers=admin_hdrs
+    )
+    assert wallet_ov.json()["available_balance"] == 40000.0
+    assert wallet_ov.json()["pending_disbursements"] == 0.0
+
+    # 4. Simulate the exact stuck state on Tranche 3: milestone.disbursed_at prematurely set while 1 farmer row is still REVIEWING!
+    ms3_res = await async_client.post(
+        "/disbursements/milestones",
+        headers=coop_hdrs,
+        data={
+            "package_id": pkg_id,
+            "title": "Tranche 3 Evidence",
+            "description": "Ready for tranche 3",
+        },
+    )
+    assert ms3_res.status_code == 201
+    ms3_id = ms3_res.json()["id"]
+    assert (
+        await async_client.patch(
+            f"/admin/milestones/{ms3_id}/review",
+            headers=admin_hdrs,
+            json={"approved": True, "disburse_now": False},
+        )
+    ).status_code == 200
+
+    # Manually mark only 1 of the 2 T3 rows DISBURSED and prematurely stamp milestone.disbursed_at
+    t3_rows = (
+        await db_session.execute(
+            select(Disbursement).where(Disbursement.milestone_id == uuid.UUID(ms3_id))
+        )
+    ).scalars().all()
+    assert len(t3_rows) == 2
+    t3_rows[0].status = DisbursementStatus.DISBURSED
+    ms3_obj = await db_session.get(DisbursementMilestone, uuid.UUID(ms3_id))
+    ms3_obj.disbursed_at = datetime.now(timezone.utc)
+    await db_session.commit()
+
+    # Self-healing check: payout-preview & wallet overview STILL detect remaining 12,500 NGN (half of 25% T3) as undisbursed & ready!
+    preview_res = await async_client.get(
+        f"/admin/disbursements/wallet/payout-preview/{ms3_id}", headers=admin_hdrs
+    )
+    assert preview_res.status_code == 200, preview_res.text
+    assert preview_res.json()["is_disbursed"] is False
+    assert preview_res.json()["can_disburse"] is True
+    assert preview_res.json()["payout_details"]["tranche_amount"] == 12500.0
+
+    stuck_ov = await async_client.get(
+        "/admin/disbursements/wallet/overview", headers=admin_hdrs
+    )
+    assert stuck_ov.json()["approved_milestones_ready_count"] == 1
+    assert stuck_ov.json()["approved_milestones_ready_amount"] == 12500.0
+
+    # Admin can disburse the remaining 12,500 NGN via POST /admin/disbursements/wallet/disburse/{ms3_id}!
+    heal_disb = await async_client.post(
+        f"/admin/disbursements/wallet/disburse/{ms3_id}",
+        headers=admin_hdrs,
+        json={"notes": "Complete remaining T3 payout"},
+    )
+    assert heal_disb.status_code == 200, heal_disb.text
+    assert heal_disb.json()["total_disbursed_for_tranche"] == 12500.0
+    assert heal_disb.json()["wallet_new_balance"] == 15000.0
+
+    final_list = await async_client.get("/disbursements", headers=admin_hdrs)
+    assert final_list.json()["items"][0]["status"] == "DISBURSED"
+    assert final_list.json()["items"][0]["pending_amount"] == 0.0
+
+
+
 
 
 

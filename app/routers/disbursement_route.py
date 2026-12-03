@@ -266,13 +266,16 @@ async def update_disbursement_status(
 ):
 
     try:
-        updated = await DisbursementService(session).update_status(
+        service = DisbursementService(session)
+        updated = await service.update_status(
             disbursement_id=disbursement_id, payload=payload, admin_user=user
         )
+        status_label = getattr(updated.status, "value", str(updated.status))
         return {
             "status": "success",
-            "message": f"Disbursement status updated to {updated.status}",
+            "message": f"Disbursement status updated to {status_label}",
             "new_status": updated.status,
+            "transaction_reference": getattr(updated, "transaction_reference", None),
         }
     except ValueError as e:
         raise HTTPException(
