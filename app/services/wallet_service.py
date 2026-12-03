@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
 
 from app.models.user_model import User, UserRole
+from app.models.profile_model import CooperativeProfile
 from app.models.wallet_model import (
     Transaction,
     TransactionStatus,
@@ -65,13 +66,32 @@ class WalletService:
     async def resolve_bank_account(
         self, user: User, payload: ResolveAccountRequestSchema
     ) -> dict:
-        account_data = await resolve_account_number(
-            account_number=payload.account_number,
-            bank_code=payload.bank_code,
+        # NOTE: Live Paystack resolve_account_number bypassed while using a personal/starter Paystack account.
+        # Uncomment below once upgraded to a Registered Business Paystack account:
+        # account_data = await resolve_account_number(
+        #     account_number=payload.account_number,
+        #     bank_code=payload.bank_code,
+        # )
+        # return {
+        #     "account_number": account_data.get("account_number", payload.account_number),
+        #     "account_name": account_data.get("account_name"),
+        #     "bank_code": payload.bank_code,
+        # }
+        coop_profile = (
+            await self.session.execute(
+                select(CooperativeProfile).where(
+                    CooperativeProfile.account_number == payload.account_number
+                )
+            )
+        ).scalars().first()
+        mock_account_name = (
+            (coop_profile.account_name if coop_profile and coop_profile.account_name else None)
+            or (user.full_name or "").strip()
+            or f"Mock Account ({payload.account_number})"
         )
         return {
-            "account_number": account_data.get("account_number", payload.account_number),
-            "account_name": account_data.get("account_name"),
+            "account_number": payload.account_number,
+            "account_name": mock_account_name,
             "bank_code": payload.bank_code,
         }
 

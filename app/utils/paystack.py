@@ -65,20 +65,31 @@ def _get_headers() -> Dict[str, str]:
 
 
 async def resolve_account_number(account_number: str, bank_code: str) -> dict:
-    """Verifies a 10-digit NUBAN account number against Paystack's lookup API."""
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        response = await client.get(
-            f"{PAYSTACK_BASE_URL}/bank/resolve",
-            headers=_get_headers(),
-            params={"account_number": account_number, "bank_code": bank_code},
-        )
-        res_data = response.json()
-        if not response.is_success or not res_data.get("status"):
-            detail = res_data.get("message", "Could not resolve bank account details.")
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail=detail
-            )
-        return res_data["data"]
+    """
+    Mock bank account resolution (bypasses Paystack /bank/resolve while using
+    a personal/starter Paystack account). Uncomment the live block below once
+    upgraded to a Registered Business Paystack account.
+    """
+    # --- Live Paystack account resolution (commented out for personal Paystack account) ---
+    # async with httpx.AsyncClient(timeout=15.0) as client:
+    #     response = await client.get(
+    #         f"{PAYSTACK_BASE_URL}/bank/resolve",
+    #         headers=_get_headers(),
+    #         params={"account_number": account_number, "bank_code": bank_code},
+    #     )
+    #     res_data = response.json()
+    #     if not response.is_success or not res_data.get("status"):
+    #         detail = res_data.get("message", "Could not resolve bank account details.")
+    #         raise HTTPException(
+    #             status_code=status.HTTP_400_BAD_REQUEST, detail=detail
+    #         )
+    #     return res_data["data"]
+
+    return {
+        "account_number": account_number,
+        "account_name": f"Mock Account ({account_number})",
+        "bank_code": bank_code,
+    }
 
 
 async def create_transfer_recipient(
