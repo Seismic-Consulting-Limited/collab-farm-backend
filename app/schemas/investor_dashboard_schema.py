@@ -1,6 +1,8 @@
+
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import List, Optional
+
 from pydantic import BaseModel, ConfigDict
 
 
@@ -89,3 +91,55 @@ class InvestorDashboardResponse(BaseModel):
     portfolio_allocation: PortfolioAllocation
     recent_investments: List[RecentInvestmentItem]
     recent_activities: List[RecentActivityItem]
+
+
+# =========================================================
+# INVESTOR REPORT SCHEMAS
+# =========================================================
+
+class InvestorReportResponse(BaseModel):
+    generated_at: datetime
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+
+    total_investments: int
+    total_invested_amount: float
+
+    pending_investments: int
+    active_investments: int
+    repaid_investments: int
+    overdue_investments: int
+
+    pending_amount: float
+    active_amount: float
+    repaid_amount: float
+    overdue_amount: float
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+# =========================================================
+# INVESTOR AUDIT LOG SCHEMAS
+# =========================================================
+
+class InvestorAuditLogItem(BaseModel):
+    id: uuid.UUID
+    actor_email: str
+    actor_name: Optional[str] = None
+    action: str
+    description: str
+    category: str
+    entity_type: Optional[str] = None
+    entity_id: Optional[uuid.UUID] = None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class InvestorAuditLogResponse(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    items: List[InvestorAuditLogItem]
+
+    model_config = ConfigDict(from_attributes=True)

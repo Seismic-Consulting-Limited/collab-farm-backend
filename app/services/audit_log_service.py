@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.audit_log_model import AuditLog
 from app.models.user_model import User
 
-
+# this function creates an audit-log entry and adds it to the active database session.
 def add_audit_log(
     session: AsyncSession,
     *,
