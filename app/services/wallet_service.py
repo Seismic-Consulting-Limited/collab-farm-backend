@@ -280,9 +280,90 @@ class WalletService:
         return tx_result.scalars().all()
 
     
+    # NOTE: Live Paystack withdrawal commented out while using a personal/starter Paystack account.
+    # Uncomment this block (and remove the mock withdrawal below) once upgraded to a Registered Business account.
+    #
+    # async def withdraw_funds(
+    #     self, user: User, payload: WithdrawalRequestSchema
+    # ) -> dict:
+    #     self._verify_investor_role(user)
+    #     result = await self.session.execute(
+    #         select(Wallet).where(Wallet.user_id == user.id)
+    #     )
+    #     wallet = result.scalars().first()
+    #
+    #     withdrawal_amount = Decimal(str(payload.amount))
+    #
+    #     if not wallet or wallet.available_balance < withdrawal_amount:
+    #         raise HTTPException(
+    #             status_code=status.HTTP_400_BAD_REQUEST,
+    #             detail="Insufficient wallet balance for this withdrawal.",
+    #         )
+    #
+    #     # 1. Derive verified account holder name directly from Paystack
+    #     resolved_account = await resolve_account_number(
+    #         account_number=payload.account_number,
+    #         bank_code=payload.bank_code,
+    #     )
+    #     verified_account_name = resolved_account["account_name"]
+    #
+    #     # 2. Create Transfer Recipient
+    #     amount_in_kobo = int(withdrawal_amount * 100)
+    #     recipient_code = await create_transfer_recipient(
+    #         name=verified_account_name,
+    #         account_number=payload.account_number,
+    #         bank_code=payload.bank_code,
+    #     )
+    #
+    #     # 3. Trigger Transfer
+    #     transfer_data = await initiate_paystack_transfer(
+    #         amount_kobo=amount_in_kobo, recipient_code=recipient_code
+    #     )
+    #
+    #     # 4. Deduct Balance & Record Transaction
+    #     wallet.available_balance -= withdrawal_amount
+    #     is_success = transfer_data.get("status") in ["success", "pending"]
+    #
+    #     transaction = Transaction(
+    #         wallet_id=wallet.id,
+    #         amount=withdrawal_amount,
+    #         description=f"Withdrawal to {payload.account_number} ({verified_account_name})",
+    #         type=TransactionType.WITHDRAWAL,
+    #         status=TransactionStatus.COMPLETED
+    #         if is_success
+    #         else TransactionStatus.FAILED,
+    #         reference=transfer_data.get("transfer_code")
+    #         or f"TRF-{uuid.uuid4().hex[:10]}",
+    #     )
+    #
+    #     self.session.add(transaction)
+    #     await self.session.flush()
+    #     add_notification(
+    #         self.session,
+    #         user.id,
+    #         "Withdrawal processed" if is_success else "Withdrawal failed",
+    #         (
+    #             f"Your withdrawal of ₦{withdrawal_amount:,.2f} was "
+    #             f"{'processed' if is_success else 'not completed'}."
+    #         ),
+    #         "WALLET_WITHDRAWAL_COMPLETED" if is_success else "WALLET_WITHDRAWAL_FAILED",
+    #         entity_type="transaction",
+    #         entity_id=transaction.id,
+    #         link="/wallet/transactions",
+    #     )
+    #     await self.session.commit()
+    #
+    #     return {
+    #         "status": "success",
+    #         "message": "Withdrawal processed successfully.",
+    #         "new_balance": wallet.available_balance,
+    #         "reference": transaction.reference,
+    #     }
+
     async def withdraw_funds(
         self, user: User, payload: WithdrawalRequestSchema
     ) -> dict:
+        """Mock withdrawal (bypasses Paystack resolve_account_number & transfer APIs)."""
         self._verify_investor_role(user)
         result = await self.session.execute(
             select(Wallet).where(Wallet.user_id == user.id)
@@ -291,46 +372,29 @@ class WalletService:
 
         withdrawal_amount = Decimal(str(payload.amount))
 
-        if not wallet or wallet.available_balance < withdrawal_amount:
+        if not wallet or Decimal(str(wallet.available_balance or 0)) < withdrawal_amount:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Insufficient wallet balance for this withdrawal.",
             )
 
-        # 1. Derive verified account holder name directly from Paystack
-        resolved_account = await resolve_account_number(
-            account_number=payload.account_number,
-            bank_code=payload.bank_code,
-        )
-        verified_account_name = resolved_account["account_name"]
+        # Bypass Paystack resolve_account_number & live transfer for personal/starter Paystack account
+        mock_account_name = user.full_name or payload.account_number
+        mock_reference = f"TRF_MOCK_{uuid.uuid4().hex[:10].upper()}"
 
-        # 2. Create Transfer Recipient
-        amount_in_kobo = int(withdrawal_amount * 100)
-        recipient_code = await create_transfer_recipient(
-            name=verified_account_name,
-            account_number=payload.account_number,
-            bank_code=payload.bank_code,
+        wallet.available_balance = (
+            Decimal(str(wallet.available_balance or 0)) - withdrawal_amount
         )
-
-        # 3. Trigger Transfer
-        transfer_data = await initiate_paystack_transfer(
-            amount_kobo=amount_in_kobo, recipient_code=recipient_code
-        )
-
-        # 4. Deduct Balance & Record Transaction
-        wallet.available_balance -= withdrawal_amount
-        is_success = transfer_data.get("status") in ["success", "pending"]
 
         transaction = Transaction(
             wallet_id=wallet.id,
             amount=withdrawal_amount,
-            description=f"Withdrawal to {payload.account_number} ({verified_account_name})",
+            description=(
+                f"Withdrawal to {payload.account_number} ({mock_account_name}) [Mock]"
+            ),
             type=TransactionType.WITHDRAWAL,
-            status=TransactionStatus.COMPLETED
-            if is_success
-            else TransactionStatus.FAILED,
-            reference=transfer_data.get("transfer_code")
-            or f"TRF-{uuid.uuid4().hex[:10]}",
+            status=TransactionStatus.COMPLETED,
+            reference=mock_reference,
         )
 
         self.session.add(transaction)
@@ -338,12 +402,9 @@ class WalletService:
         add_notification(
             self.session,
             user.id,
-            "Withdrawal processed" if is_success else "Withdrawal failed",
-            (
-                f"Your withdrawal of ₦{withdrawal_amount:,.2f} was "
-                f"{'processed' if is_success else 'not completed'}."
-            ),
-            "WALLET_WITHDRAWAL_COMPLETED" if is_success else "WALLET_WITHDRAWAL_FAILED",
+            "Withdrawal processed",
+            f"Your withdrawal of ₦{withdrawal_amount:,.2f} was processed.",
+            "WALLET_WITHDRAWAL_COMPLETED",
             entity_type="transaction",
             entity_id=transaction.id,
             link="/wallet/transactions",
@@ -352,7 +413,7 @@ class WalletService:
 
         return {
             "status": "success",
-            "message": "Withdrawal processed successfully.",
+            "message": "Withdrawal processed successfully (mock).",
             "new_balance": wallet.available_balance,
             "reference": transaction.reference,
         }

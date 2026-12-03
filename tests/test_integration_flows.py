@@ -1639,11 +1639,9 @@ async def test_admin_disbursement_wallet_and_paystack_payout_flow(
     assert t1_res.status_code == 201, t1_res.text
     assert t1_res.json()["recipient_account_number"] == "0123456789"
     assert t1_res.json()["recipient_bank_name"] == "Access Bank"
-    assert t1_res.json()["paystack_reference"].startswith("TRF_")
+    assert t1_res.json()["paystack_reference"].startswith("TRF_MOCK_")
     assert t1_res.json()["wallet_new_balance"] == 700000.0
-    assert len(paystack_payouts) == 1
-    assert paystack_payouts[0]["amount_kobo"] == 30000000
-    assert paystack_payouts[0]["recipient_code"] == "RCP_0123456789_044"
+    assert len(paystack_payouts) == 0  # Mock payout bypasses live Paystack transfer & resolve-account
 
     # 5. Cooperative submits T2 milestone -> Admin approves -> Payout preview auto-fills onboarding account & T2 amount
     ms2_res = await async_client.post(
@@ -1705,14 +1703,12 @@ async def test_admin_disbursement_wallet_and_paystack_payout_flow(
     assert disb_res.status_code == 200, disb_res.text
     disb_body = disb_res.json()
     assert disb_body["total_disbursed_for_tranche"] == 300000.0
-    assert disb_body["paystack_reference"].startswith("TRF_")
+    assert disb_body["paystack_reference"].startswith("TRF_MOCK_")
     assert disb_body["transfer_status"] == "success"
     assert disb_body["recipient_account_number"] == "0123456789"
     assert disb_body["recipient_bank_name"] == "Access Bank"
     assert disb_body["wallet_new_balance"] == 400000.0
-    assert len(paystack_payouts) == 2
-    assert paystack_payouts[1]["amount_kobo"] == 30000000
-    assert paystack_payouts[1]["recipient_code"] == "RCP_0123456789_044"
+    assert len(paystack_payouts) == 0  # Mock payout bypasses live Paystack transfer & resolve-account
 
     # 7. Admin Wallet Overview & Transactions reflect inflows and Paystack outflows
     post_ov = await async_client.get(

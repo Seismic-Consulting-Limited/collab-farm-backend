@@ -329,7 +329,7 @@ class DisbursementService:
             and not is_disbursed
             and account_number
             and bank_name
-            and bank_code
+            # and bank_code  # Bypassed during mock transfers for personal Paystack account
             and tranche_amount > 0
         )
         return CooperativePayoutDetails(
@@ -357,23 +357,42 @@ class DisbursementService:
                 status_code=http_status.HTTP_400_BAD_REQUEST,
                 detail=(
                     "Cooperative onboarding bank details are incomplete. "
-                    "Account number and bank name are required for Paystack disbursement."
+                    "Account number and bank name are required for disbursement."
                 ),
             )
         bank_code = (bank_code_override or "").strip() or resolve_bank_code(bank_name)
-        if not bank_code:
-            raise HTTPException(
-                status_code=http_status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Could not resolve Paystack bank code for cooperative bank "
-                    f"'{bank_name}'. Provide a valid bank_code."
-                ),
-            )
+        # NOTE: Strict Paystack bank_code check bypassed while using mock transfers on a personal Paystack account.
+        # Uncomment below when re-enabling live Paystack payouts:
+        # if not bank_code:
+        #     raise HTTPException(
+        #         status_code=http_status.HTTP_400_BAD_REQUEST,
+        #         detail=(
+        #             f"Could not resolve Paystack bank code for cooperative bank "
+        #             f"'{bank_name}'. Provide a valid bank_code."
+        #         ),
+        #     )
         return {
             "account_number": account_number,
             "bank_name": bank_name,
-            "bank_code": bank_code,
+            "bank_code": bank_code or "MOCK",
             "account_name": account_name or _get_cooperative_display_name(cooperative) or "Cooperative",
+        }
+
+    @staticmethod
+    def _mock_disbursement_transfer(
+        *,
+        account_number: str,
+        bank_code: str,
+        account_name: str,
+    ) -> dict[str, str]:
+        """Mock transfer used for Tranche 1 & Admin milestone disbursements (bypasses Paystack resolve_account_number & transfer APIs)."""
+        mock_reference = f"TRF_MOCK_{uuid.uuid4().hex[:10].upper()}"
+        return {
+            "verified_account_name": account_name or account_number,
+            "recipient_code": f"RCP_MOCK_{account_number}_{bank_code}",
+            "transfer_code": mock_reference,
+            "reference": mock_reference,
+            "status": "success",
         }
 
     async def _get_wallet_balances(self) -> dict[str, float]:
@@ -602,10 +621,11 @@ class DisbursementService:
             blocking_reason = "Milestone must be approved by an admin before disbursing funds."
         elif not payout_details.account_number or not payout_details.bank_name:
             blocking_reason = "Cooperative onboarding bank account details are missing."
-        elif not payout_details.bank_code:
-            blocking_reason = (
-                f"Could not resolve Paystack bank code for '{payout_details.bank_name}'."
-            )
+        # NOTE: Strict Paystack bank_code blocker bypassed while using mock transfers.
+        # elif not payout_details.bank_code:
+        #     blocking_reason = (
+        #         f"Could not resolve Paystack bank code for '{payout_details.bank_name}'."
+        #     )
         elif not has_sufficient:
             blocking_reason = (
                 f"Insufficient disbursement wallet balance. "
@@ -778,11 +798,20 @@ class DisbursementService:
             payout_account = self._resolve_payout_account_or_raise(
                 package.cooperative, bank_code_override=payload.bank_code
             )
-            payout = await execute_paystack_payout(
-                amount_naira=tranche_amount,
+            # NOTE: Live Paystack payout commented out while using a personal/starter Paystack account.
+            # Uncomment this block (and remove _mock_disbursement_transfer below) once upgraded to a Registered Business account.
+            # payout = await execute_paystack_payout(
+            #     amount_naira=tranche_amount,
+            #     account_number=payout_account["account_number"],
+            #     bank_code=payout_account["bank_code"],
+            #     account_name=payout_account["account_name"],
+            #     reason=f"CollabFarm Disbursement: {tranche_name} - {package.title}",
+            # )
+            # Bypass Paystack resolve_account_number & live transfer using mock transfer
+            payout = self._mock_disbursement_transfer(
                 account_number=payout_account["account_number"],
                 bank_code=payout_account["bank_code"],
-                reason=f"CollabFarm Disbursement: {tranche_name} - {package.title}",
+                account_name=payout_account["account_name"],
             )
             base_ref = (
                 payout.get("transfer_code")
@@ -804,7 +833,7 @@ class DisbursementService:
                     disbursement_date=now,
                     transaction_reference=tx_ref,
                     status=DisbursementStatus.DISBURSED,
-                    notes=payload.notes or f"Automatic first tranche disbursement ({tranche_name})",
+                    notes=payload.notes or f"Automatic first tranche disbursement ({tranche_name}) [Mock]",
                 )
                 self.session.add(disb)
                 created.append(disb)
@@ -821,8 +850,8 @@ class DisbursementService:
                 title="First tranche automatically disbursed",
                 message=(
                     f"{tranche_name} (₦{tranche_amount:,.2f}) was automatically disbursed "
-                    f"via Paystack to {payout_account['account_number']} ({payout_account['bank_name']}) "
-                    f"for package '{package.title}'."
+                    f"to {payout_account['account_number']} ({payout_account['bank_name']}) "
+                    f"for package '{package.title}' (mock)."
                 ),
                 entity_id=created[0].id,
                 include_admins=True,
@@ -835,7 +864,7 @@ class DisbursementService:
 
             return DisbursementRequestResponse(
                 status="success",
-                message=f"First tranche ({tranche_name}) disbursed automatically via Paystack.",
+                message=f"First tranche ({tranche_name}) disbursed automatically (mock).",
                 auto_disbursed=True,
                 package_id=package.id,
                 tranche_number=1,
@@ -1404,16 +1433,25 @@ class DisbursementService:
                 ),
             )
 
-        # Resolve cooperative's onboarding bank account & trigger Paystack payout
+        # Resolve cooperative's onboarding bank account & execute mock disbursement transfer
         payout_account = self._resolve_payout_account_or_raise(
             milestone.cooperative or package.cooperative,
             bank_code_override=bank_code_override,
         )
-        payout = await execute_paystack_payout(
-            amount_naira=tranche_amount,
+        # NOTE: Live Paystack payout commented out while using a personal/starter Paystack account.
+        # Uncomment this block (and remove _mock_disbursement_transfer below) once upgraded to a Registered Business account.
+        # payout = await execute_paystack_payout(
+        #     amount_naira=tranche_amount,
+        #     account_number=payout_account["account_number"],
+        #     bank_code=payout_account["bank_code"],
+        #     account_name=payout_account["account_name"],
+        #     reason=f"CollabFarm Disbursement: {milestone.tranche_name} - {package.title}",
+        # )
+        # Bypass Paystack resolve_account_number & live transfer using mock withdrawal/transfer
+        payout = self._mock_disbursement_transfer(
             account_number=payout_account["account_number"],
             bank_code=payout_account["bank_code"],
-            reason=f"CollabFarm Disbursement: {milestone.tranche_name} - {package.title}",
+            account_name=payout_account["account_name"],
         )
         base_ref = (
             payout.get("transfer_code")
@@ -1450,7 +1488,7 @@ class DisbursementService:
                     disbursement_date=now,
                     transaction_reference=tx_ref,
                     status=DisbursementStatus.DISBURSED,
-                    notes=notes or f"Disbursed via Paystack after milestone approval ({milestone.tranche_name})",
+                    notes=notes or f"Disbursed after milestone approval ({milestone.tranche_name}) [Mock]",
                 )
                 self.session.add(row)
                 disbursed_rows.append(row)
@@ -1472,8 +1510,8 @@ class DisbursementService:
             title="Tranche disbursement released",
             message=(
                 f"{milestone.tranche_name} (₦{total_for_tranche:,.2f}) was disbursed "
-                f"via Paystack to {payout_account['account_number']} ({payout_account['bank_name']}) "
-                f"for package '{package.title}'."
+                f"to {payout_account['account_number']} ({payout_account['bank_name']}) "
+                f"for package '{package.title}' (mock)."
             ),
             entity_id=disbursed_rows[0].id,
         )
@@ -1596,9 +1634,9 @@ class DisbursementService:
             status="success",
             message=(
                 f"Disbursed {milestone.tranche_name} "
-                f"(₦{total_for_tranche:,.2f}) via Paystack to "
+                f"(₦{total_for_tranche:,.2f}) to "
                 f"{payout_summary['recipient_account_number']} "
-                f"({payout_summary['recipient_bank_name']})."
+                f"({payout_summary['recipient_bank_name']}) (mock)."
             ),
             milestone=self._serialize_milestone(refreshed_milestone),
             disbursement_ids=[row.id for row in disbursed_rows],

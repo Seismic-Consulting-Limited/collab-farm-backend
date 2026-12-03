@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Optional
@@ -136,37 +137,47 @@ async def execute_paystack_payout(
     amount_naira: float,
     account_number: str,
     bank_code: str,
+    account_name: Optional[str] = None,
     reason: str = "CollabFarm Cooperative Disbursement",
 ) -> dict:
     """
-    Execute a full Paystack withdrawal/payout pipeline:
-    1. Resolve NUBAN account number -> verified account name
-    2. Create Paystack transfer recipient
-    3. Initiate NGN bank transfer from Paystack balance
+    Mock Paystack payout (bypasses resolve_account_number & live transfer APIs
+    for personal/starter Paystack accounts). Uncomment the live block below once
+    upgraded to a Registered Business Paystack account.
     """
-    resolved_account = await resolve_account_number(
-        account_number=account_number,
-        bank_code=bank_code,
-    )
-    verified_account_name = resolved_account["account_name"]
+    # --- Live Paystack payout pipeline (commented out for personal Paystack account) ---
+    # resolved_account = await resolve_account_number(
+    #     account_number=account_number,
+    #     bank_code=bank_code,
+    # )
+    # verified_account_name = resolved_account["account_name"]
+    #
+    # recipient_code = await create_transfer_recipient(
+    #     name=verified_account_name,
+    #     account_number=account_number,
+    #     bank_code=bank_code,
+    # )
+    #
+    # amount_kobo = int(round(float(amount_naira) * 100))
+    # transfer_data = await initiate_paystack_transfer(
+    #     amount_kobo=amount_kobo,
+    #     recipient_code=recipient_code,
+    #     reason=reason,
+    # )
+    #
+    # return {
+    #     "verified_account_name": verified_account_name,
+    #     "recipient_code": recipient_code,
+    #     "transfer_code": transfer_data.get("transfer_code"),
+    #     "reference": transfer_data.get("reference") or transfer_data.get("transfer_code"),
+    #     "status": transfer_data.get("status", "pending"),
+    # }
 
-    recipient_code = await create_transfer_recipient(
-        name=verified_account_name,
-        account_number=account_number,
-        bank_code=bank_code,
-    )
-
-    amount_kobo = int(round(float(amount_naira) * 100))
-    transfer_data = await initiate_paystack_transfer(
-        amount_kobo=amount_kobo,
-        recipient_code=recipient_code,
-        reason=reason,
-    )
-
+    mock_transfer_code = f"TRF_MOCK_{uuid.uuid4().hex[:10].upper()}"
     return {
-        "verified_account_name": verified_account_name,
-        "recipient_code": recipient_code,
-        "transfer_code": transfer_data.get("transfer_code"),
-        "reference": transfer_data.get("reference") or transfer_data.get("transfer_code"),
-        "status": transfer_data.get("status", "pending"),
+        "verified_account_name": account_name or f"Account {account_number}",
+        "recipient_code": f"RCP_MOCK_{account_number}_{bank_code}",
+        "transfer_code": mock_transfer_code,
+        "reference": mock_transfer_code,
+        "status": "success",
     }
