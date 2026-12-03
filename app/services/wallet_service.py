@@ -234,6 +234,7 @@ class WalletService:
                 select(Disbursement.package_id, func.sum(Disbursement.amount))
                 .where(
                     Disbursement.package_id.in_(package_ids),
+                    Disbursement.tranche_number.is_not(None),
                     Disbursement.status.in_(
                         [DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED]
                     ),

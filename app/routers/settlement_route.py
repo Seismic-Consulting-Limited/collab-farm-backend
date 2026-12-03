@@ -8,6 +8,11 @@ from app.db import get_async_session
 from app.models.settlement_model import SettlementStatus
 from app.models.user_model import User
 from app.schemas.settlement_schema import (
+    InvestmentInvestorPayoutResponse,
+    InvestmentSettlementDetailResponse,
+    InvestmentSettlementPaginatedResponse,
+    InvestmentSettlementReceiptReviewResponse,
+    InvestmentSettlementReturnResponse,
     PackageInvestorPayoutResponse,
     SettlementDetailResponse,
     SettlementInvestorPayoutResponse,
@@ -177,6 +182,145 @@ async def pay_investors_for_package_settlements(
 
 
 @router.get(
+    "/investments",
+    response_model=InvestmentSettlementPaginatedResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def list_investment_settlements(
+    search: Optional[str] = Query(
+        None, description="Search investor, package title, or reference"
+    ),
+    status_filter: Optional[str] = Query(
+        None,
+        alias="status",
+        description="Filter by status: ONGOING, REVIEWING, SETTLED, PAID_TO_INVESTOR, OVERDUE, REJECTED",
+    ),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """
+    Investment-level settlements list (role-scoped for Admin & Cooperative).
+    Shows investor amount invested, net amount to be settled (cooperative share removed),
+    expected settlement date, farmers count, cooperative return/verification status,
+    investor payout status, and UI action flags.
+    """
+    items, total = await SettlementService(session).get_investment_settlements(
+        user=user,
+        search=search,
+        status_filter=status_filter,
+        page=page,
+        page_size=page_size,
+    )
+    return InvestmentSettlementPaginatedResponse(
+        total=total,
+        page=page,
+        page_size=page_size,
+        items=items,
+    )
+
+
+@router.get(
+    "/investments/{investment_id}",
+    response_model=InvestmentSettlementDetailResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def get_investment_settlement_detail(
+    investment_id: uuid.UUID,
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """
+    Investment settlement detail (role-scoped for Admin & Cooperative).
+    Includes investor payout totals (net of cooperative share), expected date,
+    per-farmer breakdown showing how much each farmer is to settle, and action flags.
+    """
+    try:
+        return await SettlementService(session).get_investment_settlement_detail(
+            investment_id=investment_id, user=user
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(e)
+        )
+
+
+@router.patch(
+    "/investments/{investment_id}/return",
+    response_model=InvestmentSettlementReturnResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def report_investment_settlement_return(
+    investment_id: uuid.UUID,
+    payload: SettlementReturnReportSchema,
+    user: User = Depends(cooperative_write_access),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """
+    Cooperative reports returning settlement funds (with cooperative share removed
+    and net investor interest included) for admin verification.
+    """
+    try:
+        return await SettlementService(session).report_investment_return(
+            investment_id=investment_id, payload=payload, actor=user
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(e)
+        )
+
+
+@router.patch(
+    "/investments/{investment_id}/confirm-receipt",
+    response_model=InvestmentSettlementReceiptReviewResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def confirm_investment_settlement_receipt(
+    investment_id: uuid.UUID,
+    payload: SettlementReceiptReviewSchema,
+    admin: User = Depends(current_admin_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """
+    Admin verifies (or rejects) cooperative's reported settlement return.
+    On verification, automatically updates the admin wallet balance with the net returned amount.
+    """
+    try:
+        return await SettlementService(session).review_investment_return_receipt(
+            investment_id=investment_id, payload=payload, actor=admin
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(e)
+        )
+
+
+@router.post(
+    "/investments/{investment_id}/pay-investor",
+    response_model=InvestmentInvestorPayoutResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def pay_investor_from_investment_settlement(
+    investment_id: uuid.UUID,
+    admin: User = Depends(current_admin_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """
+    Admin pays out verified settlement funds (principal + net investor interest)
+    from the admin wallet into this specific investor's wallet.
+    """
+    try:
+        return await SettlementService(session).pay_investor_for_investment(
+            investment_id=investment_id, admin=admin
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(e)
+        )
+
+
+@router.get(
     "/{settlement_id}",
     response_model=SettlementDetailResponse,
     status_code=status.HTTP_200_OK,
@@ -231,10 +375,13 @@ async def confirm_settlement_receipt(
     session: AsyncSession = Depends(get_async_session),
 ):
     try:
-        updated = await SettlementService(session).review_return_receipt(
+        service = SettlementService(session)
+        updated = await service.review_return_receipt(
             settlement_id, payload, actor=admin
         )
         verified = updated.status == SettlementStatus.SETTLED
+        credited_amt = service._amount_due(updated) if verified else 0
+        admin_balance = await service._get_admin_wallet_available_balance()
         return {
             "status": "success",
             "message": (
@@ -246,6 +393,8 @@ async def confirm_settlement_receipt(
             "receipt_verified": verified,
             "investors_paid": updated.investors_paid_at is not None,
             "date_settled": updated.date_settled,
+            "amount_credited_to_admin_wallet": float(credited_amt),
+            "admin_wallet_new_balance": admin_balance,
         }
     except ValueError as e:
         raise HTTPException(

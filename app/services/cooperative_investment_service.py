@@ -285,7 +285,8 @@ class CooperativeInvestmentService:
         released_disbursements = [
             disbursement
             for disbursement in package.disbursements
-            if disbursement.status in released_statuses
+            if disbursement.tranche_number is not None
+            and disbursement.status in released_statuses
         ]
         total_released = sum(
             float(disbursement.amount or 0.0)

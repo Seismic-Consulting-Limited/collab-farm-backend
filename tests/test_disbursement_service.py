@@ -88,6 +88,8 @@ class TestDisbursementService(unittest.IsolatedAsyncioTestCase):
             package_id=package_id,
             cooperative_id=coop_id,
             farmer_id=farmer_id,
+            tranche_number=1,
+            tranche_name="Tranche 1",
             amount=150000.0,
             transaction_reference="DSB-TEST000001",
             status=DisbursementStatus.PENDING,

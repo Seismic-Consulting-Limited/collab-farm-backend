@@ -18,6 +18,7 @@ from app.models.farmer_model import Farmer
 from app.models.package_model import Package, PackageReviewStatus
 from app.models.cooperative_investment_model import Investment
 from app.models.user_model import User, UserRole
+from app.models.wallet_model import Transaction, TransactionStatus, TransactionType, Wallet
 from app.schemas.disbursement_schema import (
     AdminDisbursementWalletOverview,
     AdminMilestonePayoutPreview,
@@ -94,7 +95,8 @@ class DisbursementService:
         released_disbursements = [
             disbursement
             for disbursement in package.disbursements
-            if disbursement.status in released_statuses
+            if disbursement.tranche_number is not None
+            and disbursement.status in released_statuses
         ]
         total_released = sum(
             float(disbursement.amount or 0) for disbursement in released_disbursements
@@ -407,9 +409,10 @@ class DisbursementService:
             (
                 await self.session.execute(
                     select(func.coalesce(func.sum(Disbursement.amount), 0.0)).where(
+                        Disbursement.tranche_number.is_not(None),
                         Disbursement.status.in_(
                             (DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED)
-                        )
+                        ),
                     )
                 )
             ).scalar_one()
@@ -418,17 +421,62 @@ class DisbursementService:
             (
                 await self.session.execute(
                     select(func.coalesce(func.sum(Disbursement.amount), 0.0)).where(
+                        Disbursement.tranche_number.is_not(None),
                         Disbursement.status.in_(
                             (DisbursementStatus.PENDING, DisbursementStatus.REVIEWING)
-                        )
+                        ),
                     )
                 )
             ).scalar_one()
         )
-        available_balance = round(max(total_funded - total_disbursed, 0.0), 2)
+        verified_settlements = (
+            await self.session.execute(
+                select(Settlement)
+                .options(selectinload(Settlement.package))
+                .where(
+                    Settlement.status == SettlementStatus.SETTLED,
+                    Settlement.receipt_verified_by_id.is_not(None),
+                )
+            )
+        ).scalars().all()
+        total_settlements_received = 0.0
+        for stl in verified_settlements:
+            pkg = stl.package
+            net_roi = max(
+                float(getattr(pkg, "expected_roi", 0.0) or 0.0)
+                - float(getattr(pkg, "cooperative_share", 0.0) or 0.0),
+                0.0,
+            )
+            principal = float(stl.amount_settled or 0.0)
+            total_settlements_received += round(principal * (1.0 + net_roi / 100.0), 2)
+
+        total_paid_to_investors = float(
+            (
+                await self.session.execute(
+                    select(func.coalesce(func.sum(Transaction.amount), 0.0)).where(
+                        Transaction.type == TransactionType.RETURN,
+                        Transaction.status == TransactionStatus.COMPLETED,
+                        Transaction.reference.like("STL-PAY-%"),
+                    )
+                )
+            ).scalar_one()
+        )
+
+        available_balance = round(
+            max(
+                total_funded
+                - total_disbursed
+                + total_settlements_received
+                - total_paid_to_investors,
+                0.0,
+            ),
+            2,
+        )
         return {
             "total_funded": round(total_funded, 2),
             "total_disbursed": round(total_disbursed, 2),
+            "total_settlements_received": round(total_settlements_received, 2),
+            "total_paid_to_investors": round(total_paid_to_investors, 2),
             "pending_disbursements": round(pending_disbursements, 2),
             "available_balance": available_balance,
         }
@@ -448,6 +496,7 @@ class DisbursementService:
                 await self.session.execute(
                     select(func.coalesce(func.sum(Disbursement.amount), 0.0)).where(
                         Disbursement.package_id == package_id,
+                        Disbursement.tranche_number.is_not(None),
                         Disbursement.status.in_(
                             (DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED)
                         ),
@@ -483,6 +532,8 @@ class DisbursementService:
             available_balance=balances["available_balance"],
             total_funded=balances["total_funded"],
             total_disbursed=balances["total_disbursed"],
+            total_settlements_received=balances["total_settlements_received"],
+            total_paid_to_investors=balances["total_paid_to_investors"],
             pending_disbursements=balances["pending_disbursements"],
             approved_milestones_ready_count=int(ready_res[0] or 0),
             approved_milestones_ready_amount=round(float(ready_res[1] or 0.0), 2),
@@ -541,13 +592,14 @@ class DisbursementService:
                         ),
                     )
                     .where(
+                        Disbursement.tranche_number.is_not(None),
                         Disbursement.status.in_(
                             (
                                 DisbursementStatus.DISBURSED,
                                 DisbursementStatus.COMPLETED,
                                 DisbursementStatus.FAILED,
                             )
-                        )
+                        ),
                     )
                     .order_by(Disbursement.disbursement_date.desc())
                 )
@@ -582,6 +634,97 @@ class DisbursementService:
                         bank_name=bank_name,
                         tranche_name=disb.tranche_name,
                         created_at=disb.disbursement_date or disb.created_at,
+                    )
+                )
+
+        if not tx_filter or tx_filter in {"settlement_return", "settlement"}:
+            verified_stls = (
+                await self.session.execute(
+                    select(Settlement)
+                    .options(
+                        selectinload(Settlement.package)
+                        .selectinload(Package.cooperative)
+                        .selectinload(User.cooperative_profile),
+                    )
+                    .where(
+                        Settlement.status == SettlementStatus.SETTLED,
+                        Settlement.receipt_verified_by_id.is_not(None),
+                    )
+                    .order_by(Settlement.date_settled.desc())
+                )
+            ).scalars().all()
+            for stl in verified_stls:
+                pkg = stl.package
+                coop = getattr(pkg, "cooperative", None) if pkg else None
+                coop_name = _get_cooperative_display_name(coop) or "Cooperative"
+                net_roi = max(
+                    float(getattr(pkg, "expected_roi", 0.0) or 0.0)
+                    - float(getattr(pkg, "cooperative_share", 0.0) or 0.0),
+                    0.0,
+                )
+                principal = float(stl.amount_settled or 0.0)
+                net_amount = round(principal * (1.0 + net_roi / 100.0), 2)
+                entries.append(
+                    AdminWalletTransactionRead(
+                        id=stl.id,
+                        reference=stl.reference,
+                        amount=net_amount,
+                        direction="credit",
+                        type="Settlement Return",
+                        status="Verified",
+                        description=(
+                            f"Verified cooperative return (net of cooperative share) for "
+                            f"'{pkg.title if pkg else 'Package'}'"
+                        ),
+                        package_id=stl.package_id,
+                        package_title=pkg.title if pkg else "Package",
+                        counterparty_name=coop_name,
+                        created_at=stl.date_settled or stl.updated_at or stl.created_at,
+                    )
+                )
+
+        if not tx_filter or tx_filter in {"investor_payout", "payout"}:
+            payout_rows = (
+                await self.session.execute(
+                    select(Transaction, Wallet, User)
+                    .join(Wallet, Wallet.id == Transaction.wallet_id)
+                    .join(User, User.id == Wallet.user_id)
+                    .where(
+                        Transaction.type == TransactionType.RETURN,
+                        Transaction.status == TransactionStatus.COMPLETED,
+                        Transaction.reference.like("STL-PAY-%"),
+                    )
+                    .order_by(Transaction.created_at.desc())
+                )
+            ).unique().all()
+            # Map short settlement prefix -> package_id/title for clean ledger display
+            all_stls = (
+                await self.session.execute(
+                    select(Settlement).options(selectinload(Settlement.package))
+                )
+            ).scalars().all()
+            stl_by_prefix = {str(s.id)[:6].upper(): s for s in all_stls}
+            for tx, _wallet, investor_user in payout_rows:
+                parts = (tx.reference or "").split("-")
+                matched_stl = stl_by_prefix.get(parts[2]) if len(parts) >= 3 else None
+                pkg = matched_stl.package if matched_stl else None
+                entries.append(
+                    AdminWalletTransactionRead(
+                        id=tx.id,
+                        reference=tx.reference,
+                        amount=round(float(tx.amount or 0.0), 2),
+                        direction="debit",
+                        type="Investor Payout",
+                        status="Completed",
+                        description=tx.description,
+                        package_id=(
+                            matched_stl.package_id
+                            if matched_stl
+                            else uuid.UUID(int=0)
+                        ),
+                        package_title=pkg.title if pkg else "Package",
+                        counterparty_name=_get_user_display_name(investor_user),
+                        created_at=tx.created_at,
                     )
                 )
 
@@ -1671,11 +1814,12 @@ class DisbursementService:
             DisbursementStatus.COMPLETED,
         )
 
-        # 1. Total Disbursed (all-time) & cumulative disbursed prior to this month
+        # 1. Total Disbursed (all-time) & cumulative disbursed prior to this month (tranche disbursements only)
         total_query = select(
             func.coalesce(func.sum(Disbursement.amount), 0.0)
         ).where(
             Disbursement.cooperative_id == cooperative_id,
+            Disbursement.tranche_number.is_not(None),
             Disbursement.status.in_(released_statuses),
         )
         total_disbursed = float((await self.session.execute(total_query)).scalar_one())
@@ -1684,6 +1828,7 @@ class DisbursementService:
             func.coalesce(func.sum(Disbursement.amount), 0.0)
         ).where(
             Disbursement.cooperative_id == cooperative_id,
+            Disbursement.tranche_number.is_not(None),
             Disbursement.status.in_(released_statuses),
             Disbursement.disbursement_date < first_day_this_month,
         )
@@ -1691,13 +1836,16 @@ class DisbursementService:
             (await self.session.execute(prior_total_query)).scalar_one()
         )
 
-        # 2. Pending Disbursements
+        # 2. Pending / Reviewing Tranche Disbursements
         pending_query = select(
             func.coalesce(func.sum(Disbursement.amount), 0.0),
             func.count(Disbursement.id),
         ).where(
             Disbursement.cooperative_id == cooperative_id,
-            Disbursement.status == DisbursementStatus.PENDING,
+            Disbursement.tranche_number.is_not(None),
+            Disbursement.status.in_(
+                (DisbursementStatus.PENDING, DisbursementStatus.REVIEWING)
+            ),
         )
         pending_res = (await self.session.execute(pending_query)).one()
         pending_amount, pending_count = float(pending_res[0]), int(pending_res[1])
@@ -1707,6 +1855,7 @@ class DisbursementService:
             func.coalesce(func.sum(Disbursement.amount), 0.0)
         ).where(
             Disbursement.cooperative_id == cooperative_id,
+            Disbursement.tranche_number.is_not(None),
             Disbursement.disbursement_date >= first_day_this_month,
             Disbursement.status.in_(released_statuses),
         )
@@ -1718,6 +1867,7 @@ class DisbursementService:
             func.coalesce(func.sum(Disbursement.amount), 0.0)
         ).where(
             Disbursement.cooperative_id == cooperative_id,
+            Disbursement.tranche_number.is_not(None),
             Disbursement.disbursement_date >= first_day_last_month,
             Disbursement.disbursement_date < first_day_this_month,
             Disbursement.status.in_(released_statuses),
@@ -1726,9 +1876,10 @@ class DisbursementService:
             (await self.session.execute(last_month_query)).scalar_one()
         )
 
-        # 4. Total Disbursements Count
+        # 4. Total Tranche Disbursements Count
         total_count_query = select(func.count(Disbursement.id)).where(
-            Disbursement.cooperative_id == cooperative_id
+            Disbursement.cooperative_id == cooperative_id,
+            Disbursement.tranche_number.is_not(None),
         )
         total_count = int((await self.session.execute(total_count_query)).scalar_one())
 
@@ -1766,6 +1917,7 @@ class DisbursementService:
             )
             .join(Farmer, Disbursement.farmer_id == Farmer.id)
             .join(Package, Disbursement.package_id == Package.id)
+            .where(Disbursement.tranche_number.is_not(None))
         )
         if cooperative_id is not None:
             query = query.where(Disbursement.cooperative_id == cooperative_id)
@@ -1827,8 +1979,11 @@ class DisbursementService:
                         ],
                     ),
                     amount=float(disbursement.amount or 0),
-                    current_amount_disbursed=self._current_tranche_disbursed_amount(
-                        progress
+                    current_amount_disbursed=(
+                        round(float(disbursement.amount or 0.0), 2)
+                        if disbursement.status
+                        in {DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED}
+                        else 0.0
                     ),
                     disbursement_date=self._most_recent_disbursement_date(
                         package, disbursement.disbursement_date
@@ -1854,7 +2009,10 @@ class DisbursementService:
                 selectinload(Disbursement.package).selectinload(Package.package_farmers),
                 selectinload(Disbursement.recorded_by),
             )
-            .where(Disbursement.id == disbursement_id)
+            .where(
+                Disbursement.id == disbursement_id,
+                Disbursement.tranche_number.is_not(None),
+            )
         )
         if cooperative_id is not None:
             query = query.where(Disbursement.cooperative_id == cooperative_id)
@@ -1913,6 +2071,12 @@ class DisbursementService:
 
         if not disbursement:
             raise ValueError("Disbursement record not found.")
+
+        if disbursement.tranche_number is None:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="Only tranche disbursements can be approved or disbursed.",
+            )
 
         if (
             payload.status == DisbursementStatus.DISBURSED

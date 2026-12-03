@@ -536,6 +536,14 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
         role=UserRole.COOPERATIVE,
         verification_status=VerificationStatus.APPROVED,
     )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop.id,
+        cooperative_name="Settlement Test Coop",
+        account_number="0123456789",
+        bank_name="Access Bank",
+        account_name="Settlement Test Coop Account",
+    )
     investor = await create_user_in_db(
         db_session,
         email="inv.stl@collabfarm.com",
@@ -548,7 +556,7 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     coop_hdrs = await login_headers(async_client, "coop.stl@collabfarm.com")
     inv_hdrs = await login_headers(async_client, "inv.stl@collabfarm.com")
 
-    # 1. Cooperative creates package -> auto-generates PENDING disbursement; admin approves
+    # 1. Cooperative creates package -> NO full-total disbursement is created; admin approves
     pkg_res = await async_client.post(
         "/packages/",
         headers=coop_hdrs,
@@ -560,6 +568,14 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
         headers=admin_hdrs,
         json={"action": "APPROVE"},
     )
+
+    # Verify zero disbursements exist before any tranche is requested
+    initial_disbs = (
+        await db_session.execute(
+            select(Disbursement).where(Disbursement.package_id == pkg_id)
+        )
+    ).scalars().all()
+    assert initial_disbs == []
 
     # Seed investor wallet directly via Paystack verify shortcut or DB + invest
     from app.models.wallet_model import Wallet
@@ -581,15 +597,25 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     )
     assert inv_res.status_code == 201, inv_res.text
 
-    # Fetch auto-created PENDING disbursement
+    # 2. Cooperative requests Tranche 1 (30% = 150,000 NGN) -> auto-disburses individual tranche & creates ONGOING Settlement
+    t1_req = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": str(pkg_id)},
+    )
+    assert t1_req.status_code == 201, t1_req.text
+    assert t1_req.json()["tranche_amount"] == 150000.0
+
     disbursement = (
         await db_session.execute(
             select(Disbursement).where(Disbursement.package_id == pkg_id)
         )
     ).scalar_one()
-    assert disbursement.status == DisbursementStatus.PENDING
+    assert disbursement.status == DisbursementStatus.DISBURSED
+    assert disbursement.tranche_number == 1
+    assert float(disbursement.amount) == 150000.0
 
-    # 2. Cooperative cannot update disbursement status (403)
+    # 3. Cooperative cannot update disbursement status (403)
     coop_disb = await async_client.patch(
         f"/disbursements/{disbursement.id}/status",
         headers=coop_hdrs,
@@ -597,20 +623,21 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     )
     assert coop_disb.status_code == 403
 
-    # 3. Admin marks disbursement DISBURSED -> auto-creates ONGOING Settlement
+    # Admin can update tranche disbursement notes/status
     admin_disb = await async_client.patch(
         f"/disbursements/{disbursement.id}/status",
         headers=admin_hdrs,
-        json={"status": "DISBURSED", "notes": "Tranche released via bank transfer"},
+        json={"status": "DISBURSED", "notes": "Tranche 1 released"},
     )
     assert admin_disb.status_code == 200, admin_disb.text
     assert admin_disb.json()["new_status"] == "DISBURSED"
 
-    # Disbursement metrics reflect real SQL figures
+    # Disbursement metrics reflect ONLY the individual tranche amount (150k, not 500k total!)
     metrics_res = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
     assert metrics_res.status_code == 200
-    assert metrics_res.json()["total_disbursed"] == 500000.0
-    assert metrics_res.json()["this_month_amount"] == 500000.0
+    assert metrics_res.json()["total_disbursed"] == 150000.0
+    assert metrics_res.json()["this_month_amount"] == 150000.0
+    assert metrics_res.json()["pending_disbursement_amount"] == 0.0
     assert metrics_res.json()["total_disbursed_growth_pct"] == 100.0
     assert metrics_res.json()["this_month_growth_pct"] == 100.0
 
@@ -715,7 +742,7 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     assert ready_queue.json()["items"][0]["id"] == str(settlement.id)
     assert ready_queue.json()["items"][0]["investors_paid"] is False
 
-    # 8. Admin sends verified settlement funds (principal + 15% net interest = 575,000 NGN) back to investor wallet
+    # 8. Admin sends verified Tranche 1 settlement funds (150,000 principal + 15% net interest = 172,500 NGN) back to investor wallet
     # Non-admins cannot trigger payout (403)
     assert (
         await async_client.post(
@@ -730,10 +757,10 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     assert pay_res.status_code == 200, pay_res.text
     pay_body = pay_res.json()
     assert pay_body["investors_paid_count"] == 1
-    assert float(pay_body["total_principal_paid"]) == 500000.0
-    assert float(pay_body["total_interest_paid"]) == 75000.0
-    assert float(pay_body["total_paid_to_investors"]) == 575000.0
-    assert float(pay_body["payouts"][0]["new_available_balance"]) == 575000.0
+    assert float(pay_body["total_principal_paid"]) == 150000.0
+    assert float(pay_body["total_interest_paid"]) == 22500.0
+    assert float(pay_body["total_paid_to_investors"]) == 172500.0
+    assert float(pay_body["payouts"][0]["new_available_balance"]) == 172500.0
 
     # Double-paying the same settlement is blocked (409)
     dup_pay = await async_client.post(
@@ -749,26 +776,26 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     assert ready_after.status_code == 200
     assert ready_after.json()["total"] == 0
 
-    # Investor wallet now holds 575,000 NGN as settled & withdrawable available_balance, locked_funds = 0
+    # Investor wallet now holds 172,500 NGN as settled & withdrawable available_balance, locked_funds = 350,000
     inv_wallet = await async_client.get("/wallet/overview", headers=inv_hdrs)
     assert inv_wallet.status_code == 200, inv_wallet.text
-    assert float(inv_wallet.json()["available_balance"]) == 575000.0
-    assert float(inv_wallet.json()["locked_funds"]) == 0.0
-    assert float(inv_wallet.json()["settled_funds"]) == 575000.0
+    assert float(inv_wallet.json()["available_balance"]) == 172500.0
+    assert float(inv_wallet.json()["locked_funds"]) == 350000.0
+    assert float(inv_wallet.json()["settled_funds"]) == 172500.0
 
     # Investor sees the Return transaction in their wallet ledger
     inv_txs = await async_client.get("/wallet/transactions", headers=inv_hdrs)
     assert any(
-        tx["type"] == "Return" and float(tx["amount"]) == 575000.0
+        tx["type"] == "Return" and float(tx["amount"]) == 172500.0
         for tx in inv_txs.json()
     )
 
-    # Investor can immediately withdraw their settled funds (principal + interest) via Paystack
+    # Investor can immediately withdraw their settled funds (principal + interest) via mock withdrawal
     withdraw_res = await async_client.post(
         "/wallet/withdraw",
         headers=inv_hdrs,
         json={
-            "amount": 575000.0,
+            "amount": 172500.0,
             "bank_code": "058",
             "account_number": "0123456789",
         },
@@ -805,9 +832,11 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
             select(Investment).where(Investment.package_id == pkg_id)
         )
     ).scalar_one()
+    # Verify Tranche 1 disbursement is COMPLETED while package & investment stay ACTIVE
+    # (only 150k / 500k has been disbursed & settled so far)
     assert refreshed_disb.status == DisbursementStatus.COMPLETED
-    assert refreshed_pkg.status == PackageStatus.COMPLETED
-    assert refreshed_inv.status == InvestmentStatus.REPAID
+    assert refreshed_pkg.status == PackageStatus.ACTIVE
+    assert refreshed_inv.status == InvestmentStatus.ACTIVE
 
     # Verify settlement metrics compute real period growth (100% from 0 prior)
     stl_metrics = await async_client.get("/settlements/metrics", headers=admin_hdrs)
@@ -1996,6 +2025,469 @@ async def test_admin_dashboard_endpoints_end_to_end(
     assert search_coops.status_code == 200
     assert search_coops.json()["total"] == 1
     assert search_coops.json()["items"][0]["email"] == "coop.ok@collabfarm.com"
+
+
+@pytest.mark.asyncio
+async def test_multi_farmer_tranche_disbursements_only_no_total_amount_rows(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    from app.models.wallet_model import Wallet
+
+    await create_user_in_db(
+        db_session, email="admin.trch@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.trch@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop.id,
+        cooperative_name="Multi Farmer Coop",
+        account_number="0123456789",
+        bank_name="Access Bank",
+        account_name="Multi Farmer Coop Account",
+    )
+    investor = await create_user_in_db(
+        db_session,
+        email="inv.trch@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer_a = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Farmer Alpha", nin="11111111112"
+    )
+    farmer_b = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Farmer Beta", nin="22222222223"
+    )
+
+    admin_hdrs = await login_headers(async_client, "admin.trch@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.trch@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.trch@collabfarm.com")
+
+    # 1. Create 1,000,000 NGN Crop Farming package (30/30/20/20) with 600k for Alpha, 400k for Beta
+    pkg_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer_a.id,
+            title="Multi Farmer Maize Package",
+            fund_amount=1000000.0,
+            minimum_funding_target=500000.0,
+            maximum_investment=1000000.0,
+            farmers=[
+                {"farmer_id": str(farmer_a.id), "allocated_amount": 600000.0},
+                {"farmer_id": str(farmer_b.id), "allocated_amount": 400000.0},
+            ],
+        ),
+    )
+    assert pkg_res.status_code == 201, pkg_res.text
+    pkg_id = pkg_res.json()["id"]
+
+    await async_client.patch(
+        f"/admin/packages/{pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+
+    # Seed investor wallet & fund full package
+    db_session.add(
+        Wallet(
+            user_id=investor.id,
+            available_balance=1000000.0,
+            locked_funds=0.0,
+            actively_distributed=0.0,
+        )
+    )
+    await db_session.commit()
+    inv_res = await async_client.post(
+        f"/investments/{pkg_id}",
+        headers=inv_hdrs,
+        json={"amount": 1000000.0},
+    )
+    assert inv_res.status_code == 201, inv_res.text
+
+    # Before any tranche is requested: ZERO disbursements & ZERO metrics (no 600k/400k/1M full-total rows)
+    empty_list = await async_client.get("/disbursements", headers=coop_hdrs)
+    assert empty_list.status_code == 200
+    assert empty_list.json()["total"] == 0
+    assert empty_list.json()["items"] == []
+
+    empty_metrics = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
+    assert empty_metrics.status_code == 200
+    assert empty_metrics.json()["total_disbursed"] == 0.0
+    assert empty_metrics.json()["pending_disbursement_amount"] == 0.0
+    assert empty_metrics.json()["pending_disbursement_count"] == 0
+    assert empty_metrics.json()["total_disbursements_count"] == 0
+
+    # 2. Request Tranche 1 (30% = 300,000 NGN): Alpha gets 180,000, Beta gets 120,000
+    t1_res = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id},
+    )
+    assert t1_res.status_code == 201, t1_res.text
+    assert t1_res.json()["tranche_amount"] == 300000.0
+    assert len(t1_res.json()["disbursement_ids"]) == 2
+
+    t1_list = await async_client.get("/disbursements", headers=coop_hdrs)
+    assert t1_list.status_code == 200
+    assert t1_list.json()["total"] == 2
+    by_farmer = {item["farmer"]["full_name"]: item for item in t1_list.json()["items"]}
+    assert by_farmer["Farmer Alpha"]["amount"] == 180000.0
+    assert by_farmer["Farmer Alpha"]["current_amount_disbursed"] == 180000.0
+    assert by_farmer["Farmer Alpha"]["tranche_number"] == 1
+    assert by_farmer["Farmer Beta"]["amount"] == 120000.0
+    assert by_farmer["Farmer Beta"]["current_amount_disbursed"] == 120000.0
+    assert by_farmer["Farmer Beta"]["tranche_number"] == 1
+
+    t1_metrics = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
+    assert t1_metrics.json()["total_disbursed"] == 300000.0
+    assert t1_metrics.json()["pending_disbursement_amount"] == 0.0
+    assert t1_metrics.json()["total_disbursements_count"] == 2
+
+    # 3. Submit Tranche 2 milestone (30% = 300,000 NGN) -> auto-requests 180k (Alpha) + 120k (Beta) as REVIEWING
+    ms2_res = await async_client.post(
+        "/disbursements/milestones",
+        headers=coop_hdrs,
+        data={
+            "package_id": pkg_id,
+            "title": "Planting Done",
+            "description": "Planting completed for both farmers.",
+        },
+    )
+    assert ms2_res.status_code == 201, ms2_res.text
+    ms2_id = ms2_res.json()["id"]
+    assert len(ms2_res.json()["disbursement_ids"]) == 2
+
+    t2_pending_metrics = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
+    assert t2_pending_metrics.json()["total_disbursed"] == 300000.0
+    assert t2_pending_metrics.json()["pending_disbursement_amount"] == 300000.0
+    assert t2_pending_metrics.json()["pending_disbursement_count"] == 2
+    assert t2_pending_metrics.json()["total_disbursements_count"] == 4
+
+    # 4. Admin approves & disburses Tranche 2 -> total disbursed becomes 600k, pending becomes 0
+    await async_client.patch(
+        f"/admin/milestones/{ms2_id}/review",
+        headers=admin_hdrs,
+        json={"approved": True, "disburse_now": True},
+    )
+    post_t2_metrics = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
+    assert post_t2_metrics.json()["total_disbursed"] == 600000.0
+    assert post_t2_metrics.json()["pending_disbursement_amount"] == 0.0
+    assert post_t2_metrics.json()["pending_disbursement_count"] == 0
+    assert post_t2_metrics.json()["total_disbursements_count"] == 4
+
+    # Farmer investments endpoint shows individual farmer tranche amounts (180k), NOT 1,000,000 package total
+    alpha_invs = await async_client.get(
+        f"/farmers/{farmer_a.id}/investments", headers=coop_hdrs
+    )
+    assert alpha_invs.status_code == 200, alpha_invs.text
+    assert len(alpha_invs.json()) == 2
+    assert all(inv["loan_amount"] == 180000.0 for inv in alpha_invs.json())
+
+    # 5. Legacy non-tranche (tranche_number=None) DB row cannot be disbursed (400) & is excluded from listings/metrics
+    legacy_row = Disbursement(
+        package_id=uuid.UUID(pkg_id),
+        cooperative_id=coop.id,
+        farmer_id=farmer_a.id,
+        recorded_by_id=coop.id,
+        tranche_number=None,
+        amount=600000.0,
+        transaction_reference="DSB-LEGACY-FULL",
+        status=DisbursementStatus.PENDING,
+        notes="Legacy full-allocation row",
+    )
+    db_session.add(legacy_row)
+    await db_session.commit()
+
+    legacy_patch = await async_client.patch(
+        f"/disbursements/{legacy_row.id}/status",
+        headers=admin_hdrs,
+        json={"status": "DISBURSED"},
+    )
+    assert legacy_patch.status_code == 400
+    assert "tranche" in legacy_patch.json()["detail"].lower()
+
+    after_legacy_list = await async_client.get("/disbursements", headers=coop_hdrs)
+    assert after_legacy_list.json()["total"] == 4
+    after_legacy_metrics = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
+    assert after_legacy_metrics.json()["pending_disbursement_amount"] == 0.0
+    assert after_legacy_metrics.json()["total_disbursements_count"] == 4
+
+
+@pytest.mark.asyncio
+async def test_investment_settlements_admin_cooperative_and_wallet_sync(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    from app.models.wallet_model import Wallet
+
+    await create_user_in_db(
+        db_session, email="admin.invstl@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.invstl@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop.id,
+        cooperative_name="Benue Harvest Coop",
+        account_number="0123456789",
+        bank_name="Access Bank",
+        account_name="Benue Harvest Coop Account",
+    )
+    inv1 = await create_user_in_db(
+        db_session,
+        email="inv1.stl@collabfarm.com",
+        role=UserRole.INVESTOR,
+        first_name="Ada",
+        last_name="Okafor",
+        verification_status=VerificationStatus.APPROVED,
+    )
+    inv2 = await create_user_in_db(
+        db_session,
+        email="inv2.stl@collabfarm.com",
+        role=UserRole.INVESTOR,
+        first_name="Chidi",
+        last_name="Eze",
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer_a = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Musa Bello", nin="55555555551"
+    )
+    farmer_b = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Amina Sule", nin="55555555552"
+    )
+
+    admin_hdrs = await login_headers(async_client, "admin.invstl@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.invstl@collabfarm.com")
+    inv1_hdrs = await login_headers(async_client, "inv1.stl@collabfarm.com")
+    inv2_hdrs = await login_headers(async_client, "inv2.stl@collabfarm.com")
+
+    # 1. Create 1,000,000 NGN package (20% expected ROI, 5% cooperative share -> 15% net investor ROI)
+    pkg_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer_a.id,
+            title="Benue Yam Settlement Package",
+            package_type="GROWTH",
+            fund_amount=1000000.0,
+            expected_roi=20.0,
+            cooperative_share=5.0,
+            minimum_funding_target=400000.0,
+            maximum_investment=1000000.0,
+            farmers=[
+                {"farmer_id": str(farmer_a.id), "allocated_amount": 600000.0},
+                {"farmer_id": str(farmer_b.id), "allocated_amount": 400000.0},
+            ],
+        ),
+    )
+    assert pkg_res.status_code == 201, pkg_res.text
+    pkg_id = pkg_res.json()["id"]
+
+    await async_client.patch(
+        f"/admin/packages/{pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+
+    # Seed wallets & invest: Inv1 invests 1,000,000 NGN into Package 1
+    db_session.add_all(
+        [
+            Wallet(
+                user_id=inv1.id,
+                available_balance=1000000.0,
+                locked_funds=0.0,
+                actively_distributed=0.0,
+            ),
+            Wallet(
+                user_id=inv2.id,
+                available_balance=500000.0,
+                locked_funds=0.0,
+                actively_distributed=0.0,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    r1 = await async_client.post(
+        f"/investments/{pkg_id}", headers=inv1_hdrs, json={"amount": 1000000.0}
+    )
+    assert r1.status_code == 201, r1.text
+    inv1_id = r1.json()["id"]
+
+    # Also create & fund a second 500,000 NGN package by Inv2 to test multi-investment listing & selection
+    pkg2_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer_b.id,
+            title="Benue Cassava Package",
+            fund_amount=500000.0,
+            expected_roi=20.0,
+            cooperative_share=5.0,
+            farmers=[{"farmer_id": str(farmer_b.id), "allocated_amount": 500000.0}],
+        ),
+    )
+    assert pkg2_res.status_code == 201, pkg2_res.text
+    pkg2_id = pkg2_res.json()["id"]
+    await async_client.patch(
+        f"/admin/packages/{pkg2_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+    r2 = await async_client.post(
+        f"/investments/{pkg2_id}", headers=inv2_hdrs, json={"amount": 500000.0}
+    )
+    assert r2.status_code == 201, r2.text
+    inv2_id = r2.json()["id"]
+
+    # 2. Request Tranche 1 on Package 1 (30% = 300,000 NGN -> Musa 180k, Amina 120k)
+    #    Admin wallet drops from 1,500,000 -> 1,200,000
+    t1_res = await async_client.post(
+        "/disbursements/request",
+        headers=coop_hdrs,
+        json={"package_id": pkg_id},
+    )
+    assert t1_res.status_code == 201, t1_res.text
+    assert t1_res.json()["wallet_new_balance"] == 1200000.0
+
+    # 3. Cooperative views /settlements/investments -> sees both investors, packages, farmers_count, net amounts (coop share removed), reference
+    coop_list = await async_client.get("/settlements/investments", headers=coop_hdrs)
+    assert coop_list.status_code == 200, coop_list.text
+    assert coop_list.json()["total"] == 2
+    by_inv_coop = {item["investment_id"]: item for item in coop_list.json()["items"]}
+    assert by_inv_coop[inv1_id]["farmers_count"] == 2
+    assert float(by_inv_coop[inv1_id]["amount_invested"]) == 1000000.0
+    assert by_inv_coop[inv1_id]["cooperative_share_percentage"] == 5.0
+    assert float(by_inv_coop[inv1_id]["cooperative_share_amount"]) == 50000.0
+    assert by_inv_coop[inv1_id]["investor_roi_percentage"] == 15.0
+    assert float(by_inv_coop[inv1_id]["interest_amount"]) == 150000.0
+    assert float(by_inv_coop[inv1_id]["amount_to_be_settled"]) == 1150000.0
+    assert by_inv_coop[inv1_id]["can_report_return"] is True
+    assert by_inv_coop[inv1_id]["cooperative_returned"] is False
+
+    # Cooperative detail shows farmer breakdown with individual amounts to settle (net of coop share)
+    coop_detail = await async_client.get(
+        f"/settlements/investments/{inv1_id}", headers=coop_hdrs
+    )
+    assert coop_detail.status_code == 200, coop_detail.text
+    farmers_by_name = {f["farmer_name"]: f for f in coop_detail.json()["farmers"]}
+    assert float(farmers_by_name["Musa Bello"]["disbursed_amount"]) == 180000.0
+    assert float(farmers_by_name["Musa Bello"]["cooperative_share_amount"]) == 9000.0
+    assert float(farmers_by_name["Musa Bello"]["interest_amount"]) == 27000.0
+    assert float(farmers_by_name["Musa Bello"]["amount_to_be_settled"]) == 207000.0
+    assert float(farmers_by_name["Amina Sule"]["disbursed_amount"]) == 120000.0
+    assert float(farmers_by_name["Amina Sule"]["cooperative_share_amount"]) == 6000.0
+    assert float(farmers_by_name["Amina Sule"]["amount_to_be_settled"]) == 138000.0
+
+    # 4. Cooperative reports settled funds back (removes 5% coop share = 15,000; returns 345,000 to admin)
+    ret_res = await async_client.patch(
+        f"/settlements/investments/{inv1_id}/return",
+        headers=coop_hdrs,
+        json={"note": "Returned principal + net investor interest via transfer"},
+    )
+    assert ret_res.status_code == 200, ret_res.text
+    ret_body = ret_res.json()
+    assert ret_body["settlements_reported_count"] == 2
+    assert float(ret_body["principal_returned"]) == 300000.0
+    assert float(ret_body["cooperative_share_retained"]) == 15000.0
+    assert float(ret_body["investor_interest_returned"]) == 45000.0
+    assert float(ret_body["total_returned_to_admin"]) == 345000.0
+
+    # 5. Admin checks /settlements/investments -> sees cooperative returned, awaiting verification
+    admin_list_pre = await async_client.get("/settlements/investments", headers=admin_hdrs)
+    assert admin_list_pre.status_code == 200
+    admin_inv1_pre = next(
+        i for i in admin_list_pre.json()["items"] if i["investment_id"] == inv1_id
+    )
+    assert admin_inv1_pre["cooperative_returned"] is True
+    assert admin_inv1_pre["cooperative_return_verified"] is False
+    assert admin_inv1_pre["can_verify_receipt"] is True
+    assert admin_inv1_pre["can_pay_investor"] is False
+    assert admin_inv1_pre["expected_settlement_date"] is not None
+
+    # 6. Admin verifies cooperative return -> Admin Wallet automatically increases by +345,000 (1,200k -> 1,545k)
+    verify_res = await async_client.patch(
+        f"/settlements/investments/{inv1_id}/confirm-receipt",
+        headers=admin_hdrs,
+        json={"received": True, "note": "Verified cooperative deposit"},
+    )
+    assert verify_res.status_code == 200, verify_res.text
+    verify_body = verify_res.json()
+    assert verify_body["receipt_verified"] is True
+    assert float(verify_body["amount_credited_to_admin_wallet"]) == 345000.0
+    assert verify_body["admin_wallet_new_balance"] == 1545000.0
+
+    admin_wallet_after_verify = await async_client.get(
+        "/admin/disbursements/wallet/overview", headers=admin_hdrs
+    )
+    assert admin_wallet_after_verify.json()["total_settlements_received"] == 345000.0
+    assert admin_wallet_after_verify.json()["available_balance"] == 1545000.0
+
+    # Admin detail now shows verified_payable_amount = 345,000 for Inv1 and can_pay_investor = True
+    admin_detail = await async_client.get(
+        f"/settlements/investments/{inv1_id}", headers=admin_hdrs
+    )
+    assert admin_detail.status_code == 200, admin_detail.text
+    assert admin_detail.json()["cooperative_return_verified"] is True
+    assert float(admin_detail.json()["verified_payable_amount"]) == 345000.0
+    assert admin_detail.json()["can_pay_investor"] is True
+    assert admin_detail.json()["admin_wallet_available_balance"] == 1545000.0
+    assert len(admin_detail.json()["farmers"]) == 2
+
+    # 7. Admin selects Investor 1's investment and pays out to Investor 1's wallet -> moves 345,000 from Admin Wallet to Inv1 Wallet
+    pay_inv1 = await async_client.post(
+        f"/settlements/investments/{inv1_id}/pay-investor", headers=admin_hdrs
+    )
+    assert pay_inv1.status_code == 200, pay_inv1.text
+    p1 = pay_inv1.json()
+    assert float(p1["principal_paid"]) == 300000.0
+    assert float(p1["interest_paid"]) == 45000.0
+    assert float(p1["total_credited"]) == 345000.0
+    assert float(p1["investor_new_available_balance"]) == 345000.0
+    assert p1["admin_wallet_new_balance"] == 1200000.0
+
+    # Inv1 wallet shows 345,000 settled & withdrawable funds; duplicate pay blocked (409); Inv2 unaffected
+    inv1_wallet = await async_client.get("/wallet/overview", headers=inv1_hdrs)
+    assert float(inv1_wallet.json()["available_balance"]) == 345000.0
+    assert float(inv1_wallet.json()["settled_funds"]) == 345000.0
+    assert (
+        await async_client.post(
+            f"/settlements/investments/{inv1_id}/pay-investor", headers=admin_hdrs
+        )
+    ).status_code == 409
+
+    inv2_wallet = await async_client.get("/wallet/overview", headers=inv2_hdrs)
+    assert float(inv2_wallet.json()["available_balance"]) == 0.0
+    assert inv2_id != inv1_id
+
+    # Admin wallet overview & transactions reflect all inflows and outflows cleanly
+    final_admin_ov = await async_client.get(
+        "/admin/disbursements/wallet/overview", headers=admin_hdrs
+    )
+    assert final_admin_ov.json()["total_settlements_received"] == 345000.0
+    assert final_admin_ov.json()["total_paid_to_investors"] == 345000.0
+    assert final_admin_ov.json()["available_balance"] == 1200000.0
+
+    final_txs = await async_client.get(
+        "/admin/disbursements/wallet/transactions", headers=admin_hdrs
+    )
+    assert final_txs.status_code == 200
+    tx_types = {t["type"] for t in final_txs.json()}
+    assert {"Investment", "Disbursement", "Settlement Return", "Investor Payout"}.issubset(
+        tx_types
+    )
+
+
 
 
 

@@ -179,22 +179,6 @@ class PackageService:
                 status=FarmerPackageStatus.PENDING,
             )
             self.db.add(assignment)
-            farmer_user_id = getattr(farmer, "user_id", farmer.id)
-            self.db.add(
-                Disbursement(
-                    package_id=package.id,
-                    cooperative_id=user.id,
-                    farmer_id=farmer_user_id,
-                    recorded_by_id=user.id,
-                    amount=allocation.allocated_amount,
-                    transaction_reference=(
-                        f"DSB-{str(package.id)[:4].upper()}-"
-                        f"{str(farmer.id)[:4].upper()}-{uuid.uuid4().hex[:6].upper()}"
-                    ),
-                    status=DisbursementStatus.PENDING,
-                    notes=f"Auto-generated pending disbursement for package '{package.title}'",
-                )
-            )
 
         admin_ids = (await self.db.execute(
             select(User.id).where(User.role == UserRole.ADMIN)
@@ -383,17 +367,21 @@ class PackageService:
         disbursement_rows = (await self.db.execute(
             select(Disbursement).where(Disbursement.package_id == package.id)
         )).scalars().all()
-        disbursements = {row.farmer_id: row for row in disbursement_rows}
+        disbursements_by_farmer: dict[uuid.UUID, list[Disbursement]] = {}
+        for row in disbursement_rows:
+            disbursements_by_farmer.setdefault(row.farmer_id, []).append(row)
 
         for farmer_id in set(old_assignments) - set(new_allocations):
-            disbursement = disbursements.get(farmer_id)
-            if disbursement and disbursement.status != DisbursementStatus.PENDING:
+            farmer_disbursements = disbursements_by_farmer.get(farmer_id, [])
+            if any(
+                d.status != DisbursementStatus.PENDING for d in farmer_disbursements
+            ):
                 raise HTTPException(
                     status_code=409,
                     detail="A farmer with a non-pending disbursement cannot be removed from this package.",
                 )
             await self.db.delete(old_assignments[farmer_id])
-            if disbursement:
+            for disbursement in farmer_disbursements:
                 await self.db.delete(disbursement)
 
         values = changes.model_dump(exclude={"farmers", "whats_included"})
@@ -421,41 +409,6 @@ class PackageService:
                 status=FarmerPackageStatus.PENDING,
             )
             self.db.add(assignment)
-            farmer = await self.db.get(Farmer, farmer_id)
-            disbursement = Disbursement(
-                package_id=package.id,
-                cooperative_id=package.cooperative_id,
-                farmer_id=farmer.id,
-                recorded_by_id=actor.id,
-                amount=allocation.allocated_amount,
-                transaction_reference=(
-                    f"DSB-{str(package.id)[:4].upper()}-"
-                    f"{str(farmer.id)[:4].upper()}-{uuid.uuid4().hex[:6].upper()}"
-                ),
-                status=DisbursementStatus.PENDING,
-                notes=f"Auto-generated pending disbursement for package '{changes.title}'",
-            )
-            self.db.add(disbursement)
-        for farmer_id, allocation in new_allocations.items():
-            if farmer_id in disbursements:
-                disbursements[farmer_id].amount = allocation.allocated_amount
-            elif farmer_id in old_assignments:
-                farmer = await self.db.get(Farmer, farmer_id)
-                self.db.add(
-                    Disbursement(
-                        package_id=package.id,
-                        cooperative_id=package.cooperative_id,
-                        farmer_id=farmer.id,
-                        recorded_by_id=actor.id,
-                        amount=allocation.allocated_amount,
-                        transaction_reference=(
-                            f"DSB-{str(package.id)[:4].upper()}-"
-                            f"{str(farmer.id)[:4].upper()}-{uuid.uuid4().hex[:6].upper()}"
-                        ),
-                        status=DisbursementStatus.PENDING,
-                        notes=f"Auto-generated pending disbursement for package '{changes.title}'",
-                    )
-                )
 
     async def assign_farmers(
         self, user: User, package_id: uuid.UUID, payload: AssignFarmerSchema
@@ -513,13 +466,10 @@ class PackageService:
                 detail="All selected farmers are already assigned to this package.",
             )
 
-        # 4. Create PackageFarmer & Disbursement Records for Each Farmer
+        # 4. Create PackageFarmer Records for Each Farmer (disbursements are created per tranche only)
         new_assignment_ids = []
 
         for farmer_id in new_farmer_ids:
-            farmer_record = farmer_map[farmer_id]
-            farmer_user_id = getattr(farmer_record, "user_id", farmer_record.id)
-
             # Create assignment entry
             assignment = PackageFarmer(
                 package_id=package_id,
@@ -532,21 +482,6 @@ class PackageService:
             self.db.add(assignment)
             await self.db.flush()  # Populates assignment.id
             new_assignment_ids.append(assignment.id)
-
-            # Auto-generate unique disbursement reference per farmer
-            tx_ref = f"DSB-{str(package_id)[:4].upper()}-{str(farmer_id)[:4].upper()}-{uuid.uuid4().hex[:6].upper()}"
-
-            disbursement = Disbursement(
-                package_id=package_id,
-                cooperative_id=package.cooperative_id,
-                farmer_id=farmer_user_id,
-                recorded_by_id=user.id,
-                amount=float(package.fund_amount),
-                transaction_reference=tx_ref,
-                status=DisbursementStatus.PENDING,
-                notes=f"Auto-generated pending disbursement for package '{package.title}'",
-            )
-            self.db.add(disbursement)
 
         # 5. Commit Bulk Database Operations
         await self.db.commit()

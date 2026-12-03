@@ -714,7 +714,10 @@ class FarmerService:
         stmt = (
             select(Disbursement, Package)
             .join(Package, Package.id == Disbursement.package_id)
-            .where(Disbursement.farmer_id.in_(farmer_ids))
+            .where(
+                Disbursement.farmer_id.in_(farmer_ids),
+                Disbursement.tranche_number.is_not(None),
+            )
             .order_by(Disbursement.disbursement_date.desc())
         )
         result = await self.db.execute(stmt)
@@ -737,7 +740,7 @@ class FarmerService:
             farmer_id: [] for farmer_id in farmer_ids
         }
         for disbursement, package in rows:
-            amount = float(package.fund_amount or disbursement.amount or 0.0)
+            amount = float(disbursement.amount or 0.0)
             roi = float(package.expected_roi or 0.0)
             due_date = package_settlement_date(package, [disbursement])
 

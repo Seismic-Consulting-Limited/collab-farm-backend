@@ -231,6 +231,7 @@ class AdminDashboardService:
             (
                 await self.db.execute(
                     select(func.count(Disbursement.id)).where(
+                        Disbursement.tranche_number.is_not(None),
                         Disbursement.status == DisbursementStatus.REVIEWING,
                         Disbursement.milestone_id.is_(None),
                     )
@@ -427,6 +428,7 @@ class AdminDashboardService:
                 (
                     await self.db.execute(
                         select(func.coalesce(func.sum(Disbursement.amount), 0.0)).where(
+                            Disbursement.tranche_number.is_not(None),
                             Disbursement.status.in_(
                                 (
                                     DisbursementStatus.DISBURSED,
@@ -867,9 +869,10 @@ class AdminDashboardService:
         disb_q = select(
             func.coalesce(func.sum(Disbursement.amount), 0.0), func.count(Disbursement.id)
         ).where(
+            Disbursement.tranche_number.is_not(None),
             Disbursement.status.in_(
                 (DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED)
-            )
+            ),
         )
         if start_dt:
             disb_q = disb_q.where(Disbursement.disbursement_date >= start_dt)

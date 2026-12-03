@@ -227,6 +227,8 @@ class AdminDisbursementWalletOverview(BaseModel):
     available_balance: float
     total_funded: float
     total_disbursed: float
+    total_settlements_received: float = 0.0
+    total_paid_to_investors: float = 0.0
     pending_disbursements: float
     approved_milestones_ready_count: int
     approved_milestones_ready_amount: float
