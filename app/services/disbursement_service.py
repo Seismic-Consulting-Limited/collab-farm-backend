@@ -464,15 +464,17 @@ class DisbursementService:
             ).scalar_one()
         )
 
+        # Keep investment principal and settlement cash as separate pools. An
+        # unmatched/legacy investor payout must not consume principal funded for
+        # package disbursements; investor payouts are funded by verified
+        # cooperative settlements. Flooring each pool independently also keeps
+        # the wallet consistent with the investment and settlement ledger.
+        available_investment_funds = max(total_funded - total_disbursed, 0.0)
+        available_settlement_funds = max(
+            total_settlements_received - total_paid_to_investors, 0.0
+        )
         available_balance = round(
-            max(
-                total_funded
-                - total_disbursed
-                + total_settlements_received
-                - total_paid_to_investors,
-                0.0,
-            ),
-            2,
+            available_investment_funds + available_settlement_funds, 2
         )
         return {
             "total_funded": round(total_funded, 2),
