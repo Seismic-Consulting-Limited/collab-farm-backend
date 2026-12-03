@@ -49,12 +49,41 @@ class DisbursementMetricsResponse(BaseModel):
     total_disbursements_count: int
 
 
+class DisbursementTransactionItem(BaseModel):
+    id: uuid.UUID
+    farmer_id: uuid.UUID
+    farmer_name: str
+    farmer_code: Optional[str] = None
+    tranche_number: Optional[int] = None
+    tranche_name: Optional[str] = None
+    amount: float
+    status: DisbursementStatus
+    disbursement_date: datetime
+    transaction_reference: str
+    notes: Optional[str] = None
+    milestone_id: Optional[uuid.UUID] = None
+
+
+class DisbursementFarmerSummaryItem(BaseModel):
+    farmer_id: uuid.UUID
+    farmer_name: str
+    farmer_code: Optional[str] = None
+    avatar_url: Optional[str] = None
+    allocated_amount: float = 0.0
+    disbursed_amount: float = 0.0
+    pending_amount: float = 0.0
+    total_amount: float = 0.0
+
+
 class DisbursementListItemResponse(BaseModel):
     id: uuid.UUID
+    package_id: Optional[uuid.UUID] = None
     farmer: FarmerSummarySchema
     package: PackageSummarySchema
     amount: float
     current_amount_disbursed: float = 0.0
+    pending_amount: float = 0.0
+    transactions_count: int = 1
     disbursement_date: datetime
     status: DisbursementStatus
     transaction_reference: str
@@ -62,15 +91,19 @@ class DisbursementListItemResponse(BaseModel):
     tranche_number: Optional[int] = None
     tranche_name: Optional[str] = None
     milestone_id: Optional[uuid.UUID] = None
+    farmers: List[DisbursementFarmerSummaryItem] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 
 
 class DisbursementDetailResponse(BaseModel):
     id: uuid.UUID
+    package_id: Optional[uuid.UUID] = None
     farmer: FarmerSummarySchema
     package: PackageSummarySchema
     amount: float
+    total_disbursed_amount: float = 0.0
+    pending_amount: float = 0.0
     disbursement_date: datetime
     status: DisbursementStatus
     recorded_by_name: str
@@ -80,6 +113,8 @@ class DisbursementDetailResponse(BaseModel):
     tranche_name: Optional[str] = None
     milestone_id: Optional[uuid.UUID] = None
     tranches: List[DisbursementTrancheSchema] = Field(default_factory=list)
+    farmers: List[DisbursementFarmerSummaryItem] = Field(default_factory=list)
+    transactions: List[DisbursementTransactionItem] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 

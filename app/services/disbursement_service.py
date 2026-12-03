@@ -15,7 +15,7 @@ from app.models.disbursement_model import (
 )
 from app.models.settlement_model import Settlement, SettlementStatus
 from app.models.farmer_model import Farmer
-from app.models.package_model import Package, PackageReviewStatus
+from app.models.package_model import Package, PackageFarmer, PackageReviewStatus
 from app.models.cooperative_investment_model import Investment
 from app.models.user_model import User, UserRole
 from app.models.wallet_model import Transaction, TransactionStatus, TransactionType, Wallet
@@ -24,12 +24,14 @@ from app.schemas.disbursement_schema import (
     AdminMilestonePayoutPreview,
     AdminWalletTransactionRead,
     CooperativePayoutDetails,
+    DisbursementFarmerSummaryItem,
     DisbursementMetricsResponse,
     DisbursementDetailResponse,
     DisbursementListItemResponse,
     DisbursementRequestResponse,
     DisbursementRequestSchema,
     DisbursementTrancheSchema,
+    DisbursementTransactionItem,
     FarmerSummarySchema,
     MilestoneDisburseResponse,
     MilestoneEvidenceItem,
@@ -604,36 +606,43 @@ class DisbursementService:
                     .order_by(Disbursement.disbursement_date.desc())
                 )
             ).scalars().all()
+            disb_groups: dict[tuple, list[Disbursement]] = {}
             for disb in disbursements:
-                pkg = disb.package
+                key = (disb.package_id, disb.tranche_number or 0)
+                disb_groups.setdefault(key, []).append(disb)
+            for _key, group_rows in disb_groups.items():
+                rep = group_rows[0]
+                pkg = rep.package
                 profile = (
-                    getattr(disb.cooperative, "cooperative_profile", None)
-                    if disb.cooperative
+                    getattr(rep.cooperative, "cooperative_profile", None)
+                    if rep.cooperative
                     else None
                 )
-                coop_name = _get_cooperative_display_name(disb.cooperative) or "Cooperative"
+                coop_name = _get_cooperative_display_name(rep.cooperative) or "Cooperative"
                 acct_num = getattr(profile, "account_number", None) if profile else None
                 bank_name = getattr(profile, "bank_name", None) if profile else None
-                tranche_label = disb.tranche_name or "Tranche disbursement"
+                tranche_label = rep.tranche_name or "Tranche disbursement"
+                group_total = round(sum(float(r.amount or 0.0) for r in group_rows), 2)
+                base_ref = (rep.transaction_reference or "").rsplit("-", 1)[0] if len(group_rows) > 1 and "-" in (rep.transaction_reference or "") else rep.transaction_reference
                 entries.append(
                     AdminWalletTransactionRead(
-                        id=disb.id,
-                        reference=disb.transaction_reference,
-                        amount=round(float(disb.amount or 0.0), 2),
+                        id=rep.id,
+                        reference=base_ref,
+                        amount=group_total,
                         direction="debit",
                         type="Disbursement",
-                        status=str(getattr(disb.status, "value", disb.status)).title(),
+                        status=str(getattr(rep.status, "value", rep.status)).title(),
                         description=(
                             f"{tranche_label} payout to {coop_name}"
                             + (f" ({acct_num})" if acct_num else "")
                         ),
-                        package_id=disb.package_id,
+                        package_id=rep.package_id,
                         package_title=pkg.title if pkg else "Package",
                         counterparty_name=coop_name,
                         account_number=acct_num,
                         bank_name=bank_name,
-                        tranche_name=disb.tranche_name,
-                        created_at=disb.disbursement_date or disb.created_at,
+                        tranche_name=rep.tranche_name,
+                        created_at=rep.disbursement_date or rep.created_at,
                     )
                 )
 
@@ -653,8 +662,14 @@ class DisbursementService:
                     .order_by(Settlement.date_settled.desc())
                 )
             ).scalars().all()
+            stl_groups: dict[tuple, list[Settlement]] = {}
             for stl in verified_stls:
-                pkg = stl.package
+                ts = stl.date_settled or stl.updated_at or stl.created_at
+                bucket = ts.strftime("%Y-%m-%d %H:%M") if ts else ""
+                stl_groups.setdefault((stl.package_id, bucket), []).append(stl)
+            for _key, group_rows in stl_groups.items():
+                rep = group_rows[0]
+                pkg = rep.package
                 coop = getattr(pkg, "cooperative", None) if pkg else None
                 coop_name = _get_cooperative_display_name(coop) or "Cooperative"
                 net_roi = max(
@@ -662,12 +677,12 @@ class DisbursementService:
                     - float(getattr(pkg, "cooperative_share", 0.0) or 0.0),
                     0.0,
                 )
-                principal = float(stl.amount_settled or 0.0)
+                principal = sum(float(r.amount_settled or 0.0) for r in group_rows)
                 net_amount = round(principal * (1.0 + net_roi / 100.0), 2)
                 entries.append(
                     AdminWalletTransactionRead(
-                        id=stl.id,
-                        reference=stl.reference,
+                        id=rep.id,
+                        reference=rep.reference,
                         amount=net_amount,
                         direction="credit",
                         type="Settlement Return",
@@ -676,10 +691,10 @@ class DisbursementService:
                             f"Verified cooperative return (net of cooperative share) for "
                             f"'{pkg.title if pkg else 'Package'}'"
                         ),
-                        package_id=stl.package_id,
+                        package_id=rep.package_id,
                         package_title=pkg.title if pkg else "Package",
                         counterparty_name=coop_name,
-                        created_at=stl.date_settled or stl.updated_at or stl.created_at,
+                        created_at=rep.date_settled or rep.updated_at or rep.created_at,
                     )
                 )
 
@@ -697,17 +712,33 @@ class DisbursementService:
                     .order_by(Transaction.created_at.desc())
                 )
             ).unique().all()
-            # Map short settlement prefix -> package_id/title for clean ledger display
+            # Map short settlement/investment prefix -> package_id/title for clean ledger display
             all_stls = (
                 await self.session.execute(
                     select(Settlement).options(selectinload(Settlement.package))
                 )
             ).scalars().all()
             stl_by_prefix = {str(s.id)[:6].upper(): s for s in all_stls}
+            all_invs = (
+                await self.session.execute(
+                    select(Investment).options(selectinload(Investment.package))
+                )
+            ).scalars().all()
+            inv_by_prefix = {str(i.id)[:8].upper(): i for i in all_invs}
             for tx, _wallet, investor_user in payout_rows:
                 parts = (tx.reference or "").split("-")
-                matched_stl = stl_by_prefix.get(parts[2]) if len(parts) >= 3 else None
-                pkg = matched_stl.package if matched_stl else None
+                pkg = None
+                pkg_id = uuid.UUID(int=0)
+                if len(parts) >= 4 and parts[2] == "INV":
+                    matched_inv = inv_by_prefix.get(parts[3])
+                    if matched_inv:
+                        pkg = matched_inv.package
+                        pkg_id = matched_inv.package_id
+                elif len(parts) >= 3:
+                    matched_stl = stl_by_prefix.get(parts[2])
+                    if matched_stl:
+                        pkg = matched_stl.package
+                        pkg_id = matched_stl.package_id
                 entries.append(
                     AdminWalletTransactionRead(
                         id=tx.id,
@@ -717,11 +748,7 @@ class DisbursementService:
                         type="Investor Payout",
                         status="Completed",
                         description=tx.description,
-                        package_id=(
-                            matched_stl.package_id
-                            if matched_stl
-                            else uuid.UUID(int=0)
-                        ),
+                        package_id=pkg_id,
                         package_title=pkg.title if pkg else "Package",
                         counterparty_name=_get_user_display_name(investor_user),
                         created_at=tx.created_at,
@@ -1836,10 +1863,10 @@ class DisbursementService:
             (await self.session.execute(prior_total_query)).scalar_one()
         )
 
-        # 2. Pending / Reviewing Tranche Disbursements
+        # 2. Pending / Reviewing Tranche Disbursements (grouped by package)
         pending_query = select(
             func.coalesce(func.sum(Disbursement.amount), 0.0),
-            func.count(Disbursement.id),
+            func.count(func.distinct(Disbursement.package_id)),
         ).where(
             Disbursement.cooperative_id == cooperative_id,
             Disbursement.tranche_number.is_not(None),
@@ -1876,8 +1903,8 @@ class DisbursementService:
             (await self.session.execute(last_month_query)).scalar_one()
         )
 
-        # 4. Total Tranche Disbursements Count
-        total_count_query = select(func.count(Disbursement.id)).where(
+        # 4. Total Disbursed Packages Count (matches grouped GET /disbursements list)
+        total_count_query = select(func.count(func.distinct(Disbursement.package_id))).where(
             Disbursement.cooperative_id == cooperative_id,
             Disbursement.tranche_number.is_not(None),
         )
@@ -1897,6 +1924,64 @@ class DisbursementService:
             total_disbursements_count=total_count,
         )
 
+    @staticmethod
+    def _aggregate_disbursement_status(
+        rows: List[Disbursement],
+    ) -> DisbursementStatus:
+        statuses = {row.status for row in rows}
+        if DisbursementStatus.REVIEWING in statuses:
+            return DisbursementStatus.REVIEWING
+        if DisbursementStatus.PENDING in statuses:
+            return DisbursementStatus.PENDING
+        if DisbursementStatus.DISBURSED in statuses:
+            return DisbursementStatus.DISBURSED
+        if statuses == {DisbursementStatus.COMPLETED}:
+            return DisbursementStatus.COMPLETED
+        if DisbursementStatus.COMPLETED in statuses:
+            return DisbursementStatus.COMPLETED
+        return rows[0].status
+
+    @staticmethod
+    def _build_disbursement_farmers_summary(
+        package: Package, rows: List[Disbursement]
+    ) -> List[DisbursementFarmerSummaryItem]:
+        released_statuses = {
+            DisbursementStatus.DISBURSED,
+            DisbursementStatus.COMPLETED,
+        }
+        pending_statuses = {
+            DisbursementStatus.PENDING,
+            DisbursementStatus.REVIEWING,
+        }
+        alloc_by_farmer: dict[uuid.UUID, float] = {
+            pf.farmer_id: round(float(pf.allocated_amount or 0.0), 2)
+            for pf in (getattr(package, "package_farmers", None) or [])
+        }
+        by_farmer: dict[uuid.UUID, dict] = {}
+        for row in rows:
+            farmer = row.farmer
+            entry = by_farmer.setdefault(
+                row.farmer_id,
+                {
+                    "farmer_id": row.farmer_id,
+                    "farmer_name": farmer.full_name if farmer else "Farmer",
+                    "farmer_code": getattr(farmer, "farmer_code", None) if farmer else None,
+                    "avatar_url": getattr(farmer, "photo", None) if farmer else None,
+                    "allocated_amount": alloc_by_farmer.get(row.farmer_id, 0.0),
+                    "disbursed_amount": 0.0,
+                    "pending_amount": 0.0,
+                    "total_amount": 0.0,
+                },
+            )
+            amt = float(row.amount or 0.0)
+            if row.status in released_statuses:
+                entry["disbursed_amount"] = round(entry["disbursed_amount"] + amt, 2)
+                entry["total_amount"] = round(entry["total_amount"] + amt, 2)
+            elif row.status in pending_statuses:
+                entry["pending_amount"] = round(entry["pending_amount"] + amt, 2)
+                entry["total_amount"] = round(entry["total_amount"] + amt, 2)
+        return [DisbursementFarmerSummaryItem(**v) for v in by_farmer.values()]
+
     async def get_disbursements(
         self,
         cooperative_id: Optional[uuid.UUID],
@@ -1908,16 +1993,20 @@ class DisbursementService:
         page: int = 1,
         page_size: int = 10,
     ) -> Tuple[List[DisbursementListItemResponse], int]:
+        """Return disbursements grouped by package (total tranche amount per package; view detail for individual tranche transactions)."""
         query = (
             select(Disbursement)
             .options(
                 selectinload(Disbursement.farmer),
                 selectinload(Disbursement.package).selectinload(Package.disbursements),
-                selectinload(Disbursement.package).selectinload(Package.package_farmers),
+                selectinload(Disbursement.package)
+                .selectinload(Package.package_farmers)
+                .selectinload(PackageFarmer.farmer),
             )
             .join(Farmer, Disbursement.farmer_id == Farmer.id)
             .join(Package, Disbursement.package_id == Package.id)
             .where(Disbursement.tranche_number.is_not(None))
+            .order_by(Disbursement.created_at.desc())
         )
         if cooperative_id is not None:
             query = query.where(Disbursement.cooperative_id == cooperative_id)
@@ -1933,38 +2022,59 @@ class DisbursementService:
             )
 
         if package_type and package_type.strip():
-            query = query.where(Package.category.ilike(
-                f"%{package_type.strip()}%"))
-
-        if status:
-            query = query.where(Disbursement.status == status)
+            query = query.where(Package.category.ilike(f"%{package_type.strip()}%"))
 
         if start_date:
             query = query.where(Disbursement.created_at >= start_date)
         if end_date:
             query = query.where(Disbursement.created_at <= end_date)
 
-        count_stmt = select(func.count()).select_from(query.subquery())
-        total = (await self.session.execute(count_stmt)).scalar_one()
+        all_rows = (await self.session.execute(query)).scalars().unique().all()
 
-        offset = (page - 1) * page_size
-        query = query.order_by(Disbursement.created_at.desc()).offset(
-            offset).limit(page_size)
+        # Group tranche disbursement transactions by package_id (preserving newest-first package order)
+        grouped: dict[uuid.UUID, List[Disbursement]] = {}
+        for row in all_rows:
+            grouped.setdefault(row.package_id, []).append(row)
 
-        result = await self.session.execute(query)
-        disbursements = result.scalars().all()
-        items = []
-        for disbursement in disbursements:
-            package = disbursement.package
+        released_statuses = {
+            DisbursementStatus.DISBURSED,
+            DisbursementStatus.COMPLETED,
+        }
+        pending_statuses = {
+            DisbursementStatus.PENDING,
+            DisbursementStatus.REVIEWING,
+        }
+
+        all_items: List[DisbursementListItemResponse] = []
+        for pkg_id, rows in grouped.items():
+            rep = rows[0]  # latest disbursement record for this package
+            package = rep.package
+            agg_status = self._aggregate_disbursement_status(rows)
+            if status and agg_status != status and not any(r.status == status for r in rows):
+                continue
+
             progress = self._package_funding_progress(package)
-            items.append(
+            disbursed_total = round(
+                sum(float(r.amount or 0.0) for r in rows if r.status in released_statuses),
+                2,
+            )
+            pending_total = round(
+                sum(float(r.amount or 0.0) for r in rows if r.status in pending_statuses),
+                2,
+            )
+            active_total = round(disbursed_total + pending_total, 2)
+            if active_total == 0.0:
+                active_total = round(sum(float(r.amount or 0.0) for r in rows), 2)
+
+            all_items.append(
                 DisbursementListItemResponse(
-                    id=disbursement.id,
+                    id=rep.id,
+                    package_id=package.id,
                     farmer=FarmerSummarySchema(
-                        id=disbursement.farmer.id,
-                        full_name=disbursement.farmer.full_name,
-                        farmer_code=getattr(disbursement.farmer, "farmer_code", None),
-                        avatar_url=getattr(disbursement.farmer, "photo", None),
+                        id=rep.farmer.id,
+                        full_name=rep.farmer.full_name,
+                        farmer_code=getattr(rep.farmer, "farmer_code", None),
+                        avatar_url=getattr(rep.farmer, "photo", None),
                     ),
                     package=PackageSummarySchema(
                         package_code=package.package_code,
@@ -1978,25 +2088,26 @@ class DisbursementService:
                             for tranche in progress["tranches"]
                         ],
                     ),
-                    amount=float(disbursement.amount or 0),
-                    current_amount_disbursed=(
-                        round(float(disbursement.amount or 0.0), 2)
-                        if disbursement.status
-                        in {DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED}
-                        else 0.0
-                    ),
+                    amount=active_total,
+                    current_amount_disbursed=disbursed_total,
+                    pending_amount=pending_total,
+                    transactions_count=len(rows),
                     disbursement_date=self._most_recent_disbursement_date(
-                        package, disbursement.disbursement_date
+                        package, rep.disbursement_date
                     ),
-                    status=disbursement.status,
-                    transaction_reference=disbursement.transaction_reference,
-                    notes=disbursement.notes,
-                    tranche_number=disbursement.tranche_number,
-                    tranche_name=disbursement.tranche_name,
-                    milestone_id=disbursement.milestone_id,
+                    status=agg_status,
+                    transaction_reference=rep.transaction_reference,
+                    notes=rep.notes,
+                    tranche_number=rep.tranche_number,
+                    tranche_name=rep.tranche_name,
+                    milestone_id=rep.milestone_id,
+                    farmers=self._build_disbursement_farmers_summary(package, rows),
                 )
             )
-        return items, total
+
+        total = len(all_items)
+        offset = (page - 1) * page_size
+        return all_items[offset : offset + page_size], total
 
     async def get_disbursement_detail(
         self, disbursement_id: uuid.UUID, cooperative_id: Optional[uuid.UUID]
@@ -2006,7 +2117,9 @@ class DisbursementService:
             .options(
                 selectinload(Disbursement.farmer),
                 selectinload(Disbursement.package).selectinload(Package.disbursements),
-                selectinload(Disbursement.package).selectinload(Package.package_farmers),
+                selectinload(Disbursement.package)
+                .selectinload(Package.package_farmers)
+                .selectinload(PackageFarmer.farmer),
                 selectinload(Disbursement.recorded_by),
             )
             .where(
@@ -2025,8 +2138,62 @@ class DisbursementService:
         package = disbursement.package
         progress = self._package_funding_progress(package)
 
+        pkg_rows = (
+            await self.session.execute(
+                select(Disbursement)
+                .options(selectinload(Disbursement.farmer))
+                .where(
+                    Disbursement.package_id == package.id,
+                    Disbursement.tranche_number.is_not(None),
+                )
+                .order_by(
+                    Disbursement.tranche_number.asc(),
+                    Disbursement.created_at.asc(),
+                )
+            )
+        ).scalars().all()
+
+        released_statuses = {
+            DisbursementStatus.DISBURSED,
+            DisbursementStatus.COMPLETED,
+        }
+        pending_statuses = {
+            DisbursementStatus.PENDING,
+            DisbursementStatus.REVIEWING,
+        }
+        disbursed_total = round(
+            sum(float(r.amount or 0.0) for r in pkg_rows if r.status in released_statuses),
+            2,
+        )
+        pending_total = round(
+            sum(float(r.amount or 0.0) for r in pkg_rows if r.status in pending_statuses),
+            2,
+        )
+        active_total = round(disbursed_total + pending_total, 2) or round(
+            sum(float(r.amount or 0.0) for r in pkg_rows), 2
+        )
+
+        transactions = [
+            DisbursementTransactionItem(
+                id=r.id,
+                farmer_id=r.farmer_id,
+                farmer_name=r.farmer.full_name if r.farmer else "Farmer",
+                farmer_code=getattr(r.farmer, "farmer_code", None) if r.farmer else None,
+                tranche_number=r.tranche_number,
+                tranche_name=r.tranche_name,
+                amount=round(float(r.amount or 0.0), 2),
+                status=r.status,
+                disbursement_date=r.disbursement_date,
+                transaction_reference=r.transaction_reference,
+                notes=r.notes,
+                milestone_id=r.milestone_id,
+            )
+            for r in pkg_rows
+        ]
+
         return DisbursementDetailResponse(
             id=disbursement.id,
+            package_id=package.id,
             farmer={
                 "id": disbursement.farmer.id,
                 "full_name": disbursement.farmer.full_name,
@@ -2044,9 +2211,13 @@ class DisbursementService:
                     for tranche in progress["tranches"]
                 ],
             ),
-            amount=disbursement.amount,
-            disbursement_date=disbursement.disbursement_date,
-            status=disbursement.status,
+            amount=active_total,
+            total_disbursed_amount=disbursed_total,
+            pending_amount=pending_total,
+            disbursement_date=self._most_recent_disbursement_date(
+                package, disbursement.disbursement_date
+            ),
+            status=self._aggregate_disbursement_status(list(pkg_rows)) if pkg_rows else disbursement.status,
             recorded_by_name=_get_user_display_name(disbursement.recorded_by),
             transaction_reference=disbursement.transaction_reference,
             notes=disbursement.notes,
@@ -2057,6 +2228,8 @@ class DisbursementService:
                 DisbursementTrancheSchema(**tranche)
                 for tranche in progress["tranches"]
             ],
+            farmers=self._build_disbursement_farmers_summary(package, list(pkg_rows)),
+            transactions=transactions,
         )
 
     async def update_status(

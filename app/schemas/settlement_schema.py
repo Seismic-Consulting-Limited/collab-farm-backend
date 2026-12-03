@@ -47,6 +47,8 @@ class InvestorSettlementSchema(BaseModel):
 
 class FarmerTrancheSettlementItem(BaseModel):
     settlement_id: uuid.UUID
+    farmer_id: Optional[uuid.UUID] = None
+    farmer_name: Optional[str] = None
     reference: str
     tranche_number: Optional[int] = None
     tranche_name: Optional[str] = None
@@ -82,7 +84,12 @@ class SettlementListItemResponse(BaseModel):
     farmer: FarmerSummarySchema
     package: PackageSummarySchema
     cooperative_name: Optional[str] = None
+    investor_name: Optional[str] = None
+    investment_id: Optional[uuid.UUID] = None
+    amount_invested: Decimal = Decimal("0.00")
     farmers_count: int = 0
+    transactions_count: int = 1
+    settlement_ids: List[uuid.UUID] = Field(default_factory=list)
     principal_amount: Decimal = Decimal("0.00")
     cooperative_share_percentage: float = 0.0
     cooperative_share_amount: Decimal = Decimal("0.00")
@@ -98,6 +105,9 @@ class SettlementListItemResponse(BaseModel):
     receipt_verified: bool = False
     investors_paid: bool = False
     investors_paid_at: Optional[datetime] = None
+    can_report_return: bool = False
+    can_verify_receipt: bool = False
+    can_pay_investors: bool = False
     investors: List[InvestorSettlementSchema] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -108,7 +118,12 @@ class SettlementDetailResponse(BaseModel):
     farmer: FarmerSummarySchema
     package: PackageSummarySchema
     cooperative_name: Optional[str] = None
+    investor_name: Optional[str] = None
+    investment_id: Optional[uuid.UUID] = None
+    amount_invested: Decimal = Decimal("0.00")
     farmers_count: int = 0
+    transactions_count: int = 1
+    settlement_ids: List[uuid.UUID] = Field(default_factory=list)
     principal_amount: Decimal = Decimal("0.00")
     expected_roi_percentage: float = 0.0
     cooperative_share_percentage: float = 0.0
@@ -123,6 +138,7 @@ class SettlementDetailResponse(BaseModel):
     transaction_reference: str
     investors: List[InvestorSettlementSchema]
     farmers: List[SettlementFarmerBreakdownSchema] = Field(default_factory=list)
+    transactions: List[FarmerTrancheSettlementItem] = Field(default_factory=list)
     return_reported_at: Optional[datetime] = None
     return_note: Optional[str] = None
     returned_by_name: Optional[str] = None

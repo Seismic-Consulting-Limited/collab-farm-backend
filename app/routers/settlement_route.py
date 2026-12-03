@@ -380,7 +380,25 @@ async def confirm_settlement_receipt(
             settlement_id, payload, actor=admin
         )
         verified = updated.status == SettlementStatus.SETTLED
-        credited_amt = service._amount_due(updated) if verified else 0
+        if verified:
+            from sqlalchemy import select as sa_select
+            from sqlalchemy.orm import selectinload as sa_selectinload
+            from app.models.settlement_model import Settlement as SettlementModel
+
+            verified_rows = (
+                await session.execute(
+                    sa_select(SettlementModel)
+                    .options(sa_selectinload(SettlementModel.package))
+                    .where(
+                        SettlementModel.package_id == updated.package_id,
+                        SettlementModel.status == SettlementStatus.SETTLED,
+                        SettlementModel.receipt_verified_by_id.is_not(None),
+                    )
+                )
+            ).scalars().all()
+            credited_amt = sum(float(service._amount_due(r)) for r in verified_rows)
+        else:
+            credited_amt = 0.0
         admin_balance = await service._get_admin_wallet_available_balance()
         return {
             "status": "success",

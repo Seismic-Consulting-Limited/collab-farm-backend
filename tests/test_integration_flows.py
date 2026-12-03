@@ -2135,19 +2135,34 @@ async def test_multi_farmer_tranche_disbursements_only_no_total_amount_rows(
 
     t1_list = await async_client.get("/disbursements", headers=coop_hdrs)
     assert t1_list.status_code == 200
-    assert t1_list.json()["total"] == 2
-    by_farmer = {item["farmer"]["full_name"]: item for item in t1_list.json()["items"]}
-    assert by_farmer["Farmer Alpha"]["amount"] == 180000.0
-    assert by_farmer["Farmer Alpha"]["current_amount_disbursed"] == 180000.0
-    assert by_farmer["Farmer Alpha"]["tranche_number"] == 1
-    assert by_farmer["Farmer Beta"]["amount"] == 120000.0
-    assert by_farmer["Farmer Beta"]["current_amount_disbursed"] == 120000.0
-    assert by_farmer["Farmer Beta"]["tranche_number"] == 1
+    assert t1_list.json()["total"] == 1
+    pkg_row = t1_list.json()["items"][0]
+    assert pkg_row["amount"] == 300000.0
+    assert pkg_row["current_amount_disbursed"] == 300000.0
+    assert pkg_row["transactions_count"] == 2
+    by_farmer = {f["farmer_name"]: f for f in pkg_row["farmers"]}
+    assert by_farmer["Farmer Alpha"]["disbursed_amount"] == 180000.0
+    assert by_farmer["Farmer Beta"]["disbursed_amount"] == 120000.0
+
+    # Detail view exposes individual tranche transactions for each farmer
+    t1_detail = await async_client.get(
+        f"/disbursements/{pkg_row['id']}", headers=coop_hdrs
+    )
+    assert t1_detail.status_code == 200, t1_detail.text
+    assert t1_detail.json()["amount"] == 300000.0
+    assert len(t1_detail.json()["transactions"]) == 2
+    tx_by_farmer = {
+        tx["farmer_name"]: tx for tx in t1_detail.json()["transactions"]
+    }
+    assert tx_by_farmer["Farmer Alpha"]["amount"] == 180000.0
+    assert tx_by_farmer["Farmer Alpha"]["tranche_number"] == 1
+    assert tx_by_farmer["Farmer Beta"]["amount"] == 120000.0
+    assert tx_by_farmer["Farmer Beta"]["tranche_number"] == 1
 
     t1_metrics = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
     assert t1_metrics.json()["total_disbursed"] == 300000.0
     assert t1_metrics.json()["pending_disbursement_amount"] == 0.0
-    assert t1_metrics.json()["total_disbursements_count"] == 2
+    assert t1_metrics.json()["total_disbursements_count"] == 1
 
     # 3. Submit Tranche 2 milestone (30% = 300,000 NGN) -> auto-requests 180k (Alpha) + 120k (Beta) as REVIEWING
     ms2_res = await async_client.post(
@@ -2166,10 +2181,10 @@ async def test_multi_farmer_tranche_disbursements_only_no_total_amount_rows(
     t2_pending_metrics = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
     assert t2_pending_metrics.json()["total_disbursed"] == 300000.0
     assert t2_pending_metrics.json()["pending_disbursement_amount"] == 300000.0
-    assert t2_pending_metrics.json()["pending_disbursement_count"] == 2
-    assert t2_pending_metrics.json()["total_disbursements_count"] == 4
+    assert t2_pending_metrics.json()["pending_disbursement_count"] == 1
+    assert t2_pending_metrics.json()["total_disbursements_count"] == 1
 
-    # 4. Admin approves & disburses Tranche 2 -> total disbursed becomes 600k, pending becomes 0
+    # 4. Admin approves & disburses Tranche 2 -> total disbursed becomes 600k, pending becomes 0, list stays 1 grouped row
     await async_client.patch(
         f"/admin/milestones/{ms2_id}/review",
         headers=admin_hdrs,
@@ -2179,7 +2194,13 @@ async def test_multi_farmer_tranche_disbursements_only_no_total_amount_rows(
     assert post_t2_metrics.json()["total_disbursed"] == 600000.0
     assert post_t2_metrics.json()["pending_disbursement_amount"] == 0.0
     assert post_t2_metrics.json()["pending_disbursement_count"] == 0
-    assert post_t2_metrics.json()["total_disbursements_count"] == 4
+    assert post_t2_metrics.json()["total_disbursements_count"] == 1
+
+    post_t2_detail = await async_client.get(
+        f"/disbursements/{pkg_row['id']}", headers=coop_hdrs
+    )
+    assert post_t2_detail.json()["amount"] == 600000.0
+    assert len(post_t2_detail.json()["transactions"]) == 4
 
     # Farmer investments endpoint shows individual farmer tranche amounts (180k), NOT 1,000,000 package total
     alpha_invs = await async_client.get(
@@ -2213,10 +2234,11 @@ async def test_multi_farmer_tranche_disbursements_only_no_total_amount_rows(
     assert "tranche" in legacy_patch.json()["detail"].lower()
 
     after_legacy_list = await async_client.get("/disbursements", headers=coop_hdrs)
-    assert after_legacy_list.json()["total"] == 4
+    assert after_legacy_list.json()["total"] == 1
+    assert after_legacy_list.json()["items"][0]["amount"] == 600000.0
     after_legacy_metrics = await async_client.get("/disbursements/metrics", headers=coop_hdrs)
     assert after_legacy_metrics.json()["pending_disbursement_amount"] == 0.0
-    assert after_legacy_metrics.json()["total_disbursements_count"] == 4
+    assert after_legacy_metrics.json()["total_disbursements_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -2482,10 +2504,39 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
         "/admin/disbursements/wallet/transactions", headers=admin_hdrs
     )
     assert final_txs.status_code == 200
-    tx_types = {t["type"] for t in final_txs.json()}
+    txs_data = final_txs.json()
+    tx_types = {t["type"] for t in txs_data}
     assert {"Investment", "Disbursement", "Settlement Return", "Investor Payout"}.issubset(
         tx_types
     )
+    # Single consolidated transaction for each step (NOT split across farmers/tranches!)
+    assert len([t for t in txs_data if t["type"] == "Investor Payout"]) == 1
+    assert len([t for t in txs_data if t["type"] == "Settlement Return"]) == 1
+    assert len([t for t in txs_data if t["type"] == "Disbursement"]) == 1
+
+    # Main /settlements list is grouped by package (1 row showing total 345,000, NOT 2 rows per farmer/tranche!)
+    grouped_stls = await async_client.get("/settlements", headers=admin_hdrs)
+    assert grouped_stls.status_code == 200
+    assert grouped_stls.json()["total"] == 1
+    stl_row = grouped_stls.json()["items"][0]
+    assert float(stl_row["amount_to_be_settled"]) == 345000.0
+    assert float(stl_row["amount_invested"]) == 1000000.0
+    assert stl_row["transactions_count"] == 2
+    assert stl_row["investors_paid"] is True
+
+    # Viewing /settlements/{id} exposes the individual tranche transactions (207k + 138k)
+    grouped_stl_detail = await async_client.get(
+        f"/settlements/{stl_row['id']}", headers=admin_hdrs
+    )
+    assert grouped_stl_detail.status_code == 200, grouped_stl_detail.text
+    assert float(grouped_stl_detail.json()["amount_to_be_settled"]) == 345000.0
+    assert len(grouped_stl_detail.json()["transactions"]) == 2
+
+    # Investor wallet also received ONE single Return transaction for 345,000 (not 2 separate tranche payouts!)
+    inv1_txs = await async_client.get("/wallet/transactions", headers=inv1_hdrs)
+    return_txs = [t for t in inv1_txs.json() if t["type"] == "Return"]
+    assert len(return_txs) == 1
+    assert float(return_txs[0]["amount"]) == 345000.0
 
 
 

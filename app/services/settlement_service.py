@@ -134,6 +134,59 @@ class SettlementService:
     def _payout_tx_ref(settlement_id: uuid.UUID, investment_id: uuid.UUID) -> str:
         return f"STL-PAY-{str(settlement_id)[:6].upper()}-{str(investment_id)[:6].upper()}"
 
+    @staticmethod
+    def _investment_payout_tx_ref(investment_id: uuid.UUID) -> str:
+        return f"STL-PAY-INV-{str(investment_id)[:8].upper()}-{uuid.uuid4().hex[:6].upper()}"
+
+    async def _investment_already_paid_total(
+        self, investment_id: uuid.UUID
+    ) -> Decimal:
+        inv_prefix = f"STL-PAY-INV-{str(investment_id)[:8].upper()}-%"
+        legacy_suffix = f"STL-PAY-%-{str(investment_id)[:6].upper()}"
+        total = (
+            await self.session.execute(
+                select(func.coalesce(func.sum(Transaction.amount), 0.0)).where(
+                    Transaction.type == TransactionType.RETURN,
+                    Transaction.status == TransactionStatus.COMPLETED,
+                    or_(
+                        Transaction.reference.like(inv_prefix),
+                        Transaction.reference.like(legacy_suffix),
+                    ),
+                )
+            )
+        ).scalar_one()
+        return Decimal(str(total or 0)).quantize(Decimal("0.01"))
+
+    async def _load_paid_totals_by_investment(
+        self, investment_ids: List[uuid.UUID]
+    ) -> dict[uuid.UUID, Decimal]:
+        if not investment_ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(Transaction.reference, Transaction.amount).where(
+                    Transaction.type == TransactionType.RETURN,
+                    Transaction.status == TransactionStatus.COMPLETED,
+                    Transaction.reference.like("STL-PAY-%"),
+                )
+            )
+        ).all()
+        by_inv8 = {str(iid)[:8].upper(): iid for iid in investment_ids}
+        by_inv6 = {str(iid)[:6].upper(): iid for iid in investment_ids}
+        totals: dict[uuid.UUID, Decimal] = {iid: Decimal("0.00") for iid in investment_ids}
+        for ref, amt in rows:
+            parts = (ref or "").split("-")
+            matched_iid: Optional[uuid.UUID] = None
+            if len(parts) >= 4 and parts[2] == "INV":
+                matched_iid = by_inv8.get(parts[3])
+            elif len(parts) >= 4:
+                matched_iid = by_inv6.get(parts[3])
+            if matched_iid is not None:
+                totals[matched_iid] = (
+                    totals[matched_iid] + Decimal(str(amt or 0))
+                ).quantize(Decimal("0.01"))
+        return totals
+
     async def _get_admin_wallet_available_balance(self) -> float:
         from app.services.disbursement_service import DisbursementService
 
@@ -301,6 +354,8 @@ class SettlementService:
                 tranche_items.append(
                     FarmerTrancheSettlementItem(
                         settlement_id=s.id,
+                        farmer_id=s.farmer_id,
+                        farmer_name=info["farmer_name"],
                         reference=s.reference,
                         tranche_number=getattr(s.disbursement, "tranche_number", None),
                         tranche_name=getattr(s.disbursement, "tranche_name", None),
@@ -491,6 +546,187 @@ class SettlementService:
             query = query.where(Package.cooperative_id == user.id)
         return query
 
+    @classmethod
+    def _aggregate_settlement_status(
+        cls, rows: List[Settlement]
+    ) -> SettlementStatus:
+        display_statuses = [cls._display_status(r) for r in rows]
+        status_set = set(display_statuses)
+        if SettlementStatus.REVIEWING in status_set:
+            return SettlementStatus.REVIEWING
+        if status_set == {SettlementStatus.SETTLED}:
+            return SettlementStatus.SETTLED
+        if SettlementStatus.REJECTED in status_set:
+            return SettlementStatus.REJECTED
+        if SettlementStatus.OVERDUE in status_set:
+            return SettlementStatus.OVERDUE
+        if SettlementStatus.ONGOING in status_set:
+            return SettlementStatus.ONGOING
+        return display_statuses[0]
+
+    @classmethod
+    def _grouped_list_item(
+        cls,
+        rows: List[Settlement],
+        *,
+        viewer: Optional[User] = None,
+        paid_totals: Optional[dict[uuid.UUID, Decimal]] = None,
+    ) -> SettlementListItemResponse:
+        rep = rows[0]
+        package = rep.package
+        principal = sum(
+            (Decimal(str(r.amount_settled or 0)) for r in rows), Decimal("0.00")
+        ).quantize(Decimal("0.01"))
+        amount_due = sum(
+            (cls._amount_due(r) for r in rows), Decimal("0.00")
+        ).quantize(Decimal("0.01"))
+        interest_amt = (amount_due - principal).quantize(Decimal("0.01"))
+        coop_share_pct = float(package.cooperative_share or 0.0)
+        coop_share_amt = cls._coop_share_amount(principal, package)
+
+        farmers_set = {pf.farmer_id for pf in (getattr(package, "package_farmers", None) or [])}
+        for r in rows:
+            farmers_set.add(r.farmer_id)
+        farmers_count = len(farmers_set)
+
+        pkg_investments = list(getattr(package, "investments", None) or [])
+        amount_invested = sum(
+            (Decimal(str(inv.amount or 0)) for inv in pkg_investments), Decimal("0.00")
+        ).quantize(Decimal("0.01"))
+        investor_names = [
+            cls._get_user_display_name(inv.investor)
+            for inv in pkg_investments
+            if inv.investor
+        ]
+        investor_display = ", ".join(dict.fromkeys(investor_names)) if investor_names else None
+        primary_inv_id = pkg_investments[0].id if pkg_investments else None
+
+        due_dates = [d for r in rows if (d := cls._settlement_due_date(r)) is not None]
+        due_date = max(due_dates) if due_dates else None
+        settled_dates = [r.date_settled for r in rows if r.date_settled is not None]
+        latest_date_settled = max(settled_dates) if settled_dates else None
+        reported_dates = [
+            r.return_reported_at for r in rows if r.return_reported_at is not None
+        ]
+        latest_reported = max(reported_dates) if reported_dates else None
+        paid_dates = [
+            r.investors_paid_at for r in rows if r.investors_paid_at is not None
+        ]
+        latest_paid_at = max(paid_dates) if paid_dates else None
+
+        agg_status = cls._aggregate_settlement_status(rows)
+        has_reportable = any(
+            r.status
+            in {
+                SettlementStatus.ONGOING,
+                SettlementStatus.PENDING,
+                SettlementStatus.DISBURSED,
+                SettlementStatus.REJECTED,
+            }
+            for r in rows
+        )
+        has_reviewing = any(r.status == SettlementStatus.REVIEWING for r in rows)
+        verified_rows = [
+            r
+            for r in rows
+            if r.status == SettlementStatus.SETTLED
+            and r.receipt_verified_by_id is not None
+        ]
+        receipt_verified = bool(verified_rows) and len(verified_rows) == len(rows)
+        cooperative_returned = any(
+            r.status in {SettlementStatus.REVIEWING, SettlementStatus.SETTLED}
+            for r in rows
+        )
+        investors_paid = bool(rows) and all(r.investors_paid_at is not None for r in rows)
+        has_verified_unpaid = any(r.investors_paid_at is None for r in verified_rows)
+
+        # Build aggregated investor list across the package
+        package_amount = Decimal(str(package.fund_amount or 0))
+        net_roi_rate = Decimal(str(cls._net_settlement_percentage(package))) / Decimal("100")
+        investors_list: List[InvestorSettlementSchema] = []
+        for inv in pkg_investments:
+            inv_amt = Decimal(str(inv.amount or 0)).quantize(Decimal("0.01"))
+            if package_amount > 0:
+                share = principal / package_amount
+                inv_principal = (inv_amt * share).quantize(Decimal("0.01"))
+                inv_interest = (inv_principal * net_roi_rate).quantize(Decimal("0.01"))
+                inv_due = (inv_principal + inv_interest).quantize(Decimal("0.01"))
+            else:
+                inv_interest = Decimal("0.00")
+                inv_due = Decimal("0.00")
+            paid_amt = (paid_totals or {}).get(inv.id, Decimal("0.00"))
+            inv_is_paid = investors_paid or (inv_due > 0 and paid_amt >= inv_due - Decimal("0.01"))
+            investors_list.append(
+                InvestorSettlementSchema(
+                    investor_id=inv.investor_id,
+                    investment_id=inv.id,
+                    investor_name=(
+                        cls._get_user_display_name(inv.investor)
+                        if inv.investor
+                        else str(inv.investor_id)
+                    ),
+                    amount_invested=inv_amt,
+                    interest_amount=inv_interest,
+                    amount_to_be_settled=inv_due,
+                    expected_settlement_date=due_date,
+                    is_paid=inv_is_paid,
+                )
+            )
+
+        return SettlementListItemResponse(
+            id=rep.id,
+            farmer=FarmerSummarySchema(
+                id=rep.farmer.id,
+                full_name=rep.farmer.full_name,
+                farmer_code=rep.farmer.farmer_code,
+                avatar_url=rep.farmer.photo,
+            ),
+            package=PackageSummarySchema(
+                id=package.id,
+                title=package.title,
+                category=str(getattr(package.category, "value", package.category)),
+                package_total_amount=float(package.fund_amount or 0),
+            ),
+            cooperative_name=cls._cooperative_display_name(package),
+            investor_name=investor_display,
+            investment_id=primary_inv_id,
+            amount_invested=amount_invested,
+            farmers_count=farmers_count,
+            transactions_count=len(rows),
+            settlement_ids=[r.id for r in rows],
+            principal_amount=principal,
+            cooperative_share_percentage=coop_share_pct,
+            cooperative_share_amount=coop_share_amt,
+            interest_amount=interest_amt,
+            amount_to_be_settled=amount_due,
+            category=str(getattr(package.category, "value", package.category)),
+            settlement_due_date=due_date,
+            date_settled=latest_date_settled,
+            status=agg_status,
+            reference=rep.reference,
+            return_reported_at=latest_reported,
+            cooperative_returned=cooperative_returned,
+            receipt_verified=receipt_verified,
+            investors_paid=investors_paid,
+            investors_paid_at=latest_paid_at,
+            can_report_return=(
+                viewer is not None
+                and viewer.role == UserRole.COOPERATIVE
+                and has_reportable
+            ),
+            can_verify_receipt=(
+                viewer is not None
+                and viewer.role == UserRole.ADMIN
+                and has_reviewing
+            ),
+            can_pay_investors=(
+                viewer is not None
+                and viewer.role == UserRole.ADMIN
+                and has_verified_unpaid
+            ),
+            investors=investors_list,
+        )
+
     async def get_metrics(self, user: User) -> SettlementMetricsResponse:
         now = datetime.now(timezone.utc)
         first_day_this_month = now.replace(
@@ -520,7 +756,7 @@ class SettlementService:
             Decimal("0.00"),
         )
         pending_amount = sum((self._amount_due(row) for row in pending), Decimal("0.00"))
-        pending_count = len(pending)
+        pending_count = len({row.package_id for row in pending})
         this_month_amount = sum(
             (
                 self._amount_due(row)
@@ -538,7 +774,7 @@ class SettlementService:
             ),
             Decimal("0.00"),
         )
-        total_count = len(settlements)
+        total_count = len({row.package_id for row in settlements})
 
         return SettlementMetricsResponse(
             total_settled=total_settled,
@@ -565,6 +801,7 @@ class SettlementService:
         page: int = 1,
         page_size: int = 10,
     ) -> Tuple[List[SettlementListItemResponse], int]:
+        """Return settlements grouped by package (total settlement amount per package; view detail for individual tranche transactions)."""
         query = self._settlement_query(user).join(
             Farmer, Settlement.farmer_id == Farmer.id
         )
@@ -587,50 +824,44 @@ class SettlementService:
         if end_date:
             query = query.where(Settlement.created_at <= end_date)
 
-        if status in {
-            SettlementStatus.ONGOING,
-            SettlementStatus.PENDING,
-            SettlementStatus.OVERDUE,
-        }:
-            query = query.where(
-                Settlement.status.in_(
-                    [SettlementStatus.ONGOING, SettlementStatus.PENDING, SettlementStatus.DISBURSED]
+        all_rows = (
+            await self.session.execute(query.order_by(Settlement.created_at.desc()))
+        ).scalars().unique().all()
+
+        grouped: dict[uuid.UUID, List[Settlement]] = {}
+        for row in all_rows:
+            grouped.setdefault(row.package_id, []).append(row)
+
+        all_inv_ids = [
+            inv.id
+            for rows in grouped.values()
+            for inv in (getattr(rows[0].package, "investments", None) or [])
+        ]
+        paid_totals = await self._load_paid_totals_by_investment(list(set(all_inv_ids)))
+
+        desired_status = (
+            SettlementStatus.ONGOING if status == SettlementStatus.PENDING else status
+        )
+        items: List[SettlementListItemResponse] = []
+        for _pkg_id, rows in grouped.items():
+            if desired_status:
+                matching = [
+                    r for r in rows if self._display_status(r) == desired_status
+                ]
+                if not matching:
+                    continue
+                rows_to_show = matching
+            else:
+                rows_to_show = rows
+            items.append(
+                self._grouped_list_item(
+                    rows_to_show, viewer=user, paid_totals=paid_totals
                 )
             )
-            all_rows = (await self.session.execute(
-                query.order_by(Settlement.created_at.desc())
-            )).scalars().unique().all()
-            desired_status = (
-                SettlementStatus.ONGOING
-                if status == SettlementStatus.PENDING
-                else status
-            )
-            matched_rows = [
-                row
-                for row in all_rows
-                if self._display_status(row) == desired_status
-            ]
-            total = len(matched_rows)
-            offset = (page - 1) * page_size
-            return [
-                self._list_item(row)
-                for row in matched_rows[offset : offset + page_size]
-            ], total
-        elif status:
-            query = query.where(Settlement.status == status)
 
-        # Count total matches without eager-load options.
-        count_stmt = select(func.count()).select_from(query.order_by(None).subquery())
-        total = (await self.session.execute(count_stmt)).scalar_one()
-
-        # Paginate results
+        total = len(items)
         offset = (page - 1) * page_size
-        query = query.order_by(Settlement.created_at.desc()).offset(
-            offset).limit(page_size)
-
-        result = await self.session.execute(query)
-        settlements = result.scalars().unique().all()
-        return [self._list_item(row) for row in settlements], total
+        return items[offset : offset + page_size], total
 
     async def get_package_settlements(
         self,
@@ -733,12 +964,8 @@ class SettlementService:
                 detail="You can only view settlements for your cooperative.",
             )
         package = settlement.package
-        principal = Decimal(str(settlement.amount_settled or 0)).quantize(Decimal("0.01"))
         net_percentage = self._net_settlement_percentage(package)
-        amount_due = self._amount_due(settlement)
-        return_amount = (amount_due - principal).quantize(Decimal("0.01"))
         coop_share_pct = float(package.cooperative_share or 0.0)
-        coop_share_amt = self._coop_share_amount(principal, package)
 
         pkg_settlements = (
             await self.session.execute(
@@ -749,27 +976,51 @@ class SettlementService:
                     selectinload(Settlement.package),
                 )
                 .where(Settlement.package_id == package.id)
+                .order_by(Settlement.created_at.asc())
             )
         ).scalars().unique().all()
 
-        candidate_refs = [
-            self._payout_tx_ref(settlement.id, inv.id)
-            for inv in (package.investments or [])
-        ]
-        paid_refs = await self._load_paid_tx_refs(candidate_refs)
+        rows = list(pkg_settlements) or [settlement]
+        inv_ids = [inv.id for inv in (package.investments or [])]
+        paid_totals = await self._load_paid_totals_by_investment(inv_ids)
+        grouped = self._grouped_list_item(rows, viewer=user, paid_totals=paid_totals)
 
-        receipt_verified = (
-            settlement.status == SettlementStatus.SETTLED
-            and settlement.receipt_verified_by_id is not None
-        )
-        investors_paid = settlement.investors_paid_at is not None
-
-        package_summary = PackageSummarySchema(
-            id=package.id,
-            title=package.title,
-            category=str(getattr(package.category, "value", package.category)),
-            package_total_amount=float(package.fund_amount or 0),
-        )
+        farmers_breakdown = self._build_package_farmers_breakdown(package, rows)
+        transactions: List[FarmerTrancheSettlementItem] = []
+        for s in sorted(
+            rows,
+            key=lambda r: (
+                getattr(r.disbursement, "tranche_number", None) or 0,
+                r.created_at,
+            ),
+        ):
+            s_principal = Decimal(str(s.amount_settled or 0)).quantize(Decimal("0.01"))
+            s_due = self._amount_due(s)
+            s_interest = (s_due - s_principal).quantize(Decimal("0.01"))
+            transactions.append(
+                FarmerTrancheSettlementItem(
+                    settlement_id=s.id,
+                    farmer_id=s.farmer_id,
+                    farmer_name=s.farmer.full_name if s.farmer else "Farmer",
+                    reference=s.reference,
+                    tranche_number=getattr(s.disbursement, "tranche_number", None),
+                    tranche_name=getattr(s.disbursement, "tranche_name", None),
+                    principal_amount=s_principal,
+                    cooperative_share_amount=self._coop_share_amount(s_principal, package),
+                    interest_amount=s_interest,
+                    amount_to_be_settled=s_due,
+                    status=self._display_status(s),
+                    settlement_due_date=self._settlement_due_date(s),
+                    return_reported_at=s.return_reported_at,
+                    receipt_verified=(
+                        s.status == SettlementStatus.SETTLED
+                        and s.receipt_verified_by_id is not None
+                    ),
+                    date_settled=s.date_settled,
+                    investors_paid=s.investors_paid_at is not None,
+                    investors_paid_at=s.investors_paid_at,
+                )
+            )
 
         return SettlementDetailResponse(
             id=settlement.id,
@@ -779,24 +1030,30 @@ class SettlementService:
                 "farmer_code": settlement.farmer.farmer_code,
                 "avatar_url": settlement.farmer.photo,
             },
-            package=package_summary,
-            cooperative_name=self._cooperative_display_name(package),
-            farmers_count=len(getattr(package, "package_farmers", None) or []),
-            principal_amount=principal,
+            package=grouped.package,
+            cooperative_name=grouped.cooperative_name,
+            investor_name=grouped.investor_name,
+            investment_id=grouped.investment_id,
+            amount_invested=grouped.amount_invested,
+            farmers_count=grouped.farmers_count,
+            transactions_count=len(rows),
+            settlement_ids=[r.id for r in rows],
+            principal_amount=grouped.principal_amount,
             expected_roi_percentage=float(package.expected_roi or 0.0),
             cooperative_share_percentage=coop_share_pct,
-            cooperative_share_amount=coop_share_amt,
-            amount_to_be_settled=amount_due,
+            cooperative_share_amount=grouped.cooperative_share_amount,
+            amount_to_be_settled=grouped.amount_to_be_settled,
             settlement_percentage=net_percentage,
-            return_amount=return_amount,
-            settlement_due_date=self._settlement_due_date(settlement),
-            date_settled=settlement.date_settled,
-            status=self._display_status(settlement),
+            return_amount=grouped.interest_amount,
+            settlement_due_date=grouped.settlement_due_date,
+            date_settled=grouped.date_settled,
+            status=grouped.status,
             reference=settlement.reference,
             transaction_reference=settlement.reference,
-            investors=self._investor_settlements(settlement, paid_refs=paid_refs),
-            farmers=self._build_package_farmers_breakdown(package, list(pkg_settlements)),
-            return_reported_at=settlement.return_reported_at,
+            investors=grouped.investors,
+            farmers=farmers_breakdown,
+            transactions=transactions,
+            return_reported_at=grouped.return_reported_at,
             return_note=settlement.return_note,
             returned_by_name=(
                 self._get_user_display_name(settlement.returned_by)
@@ -804,38 +1061,23 @@ class SettlementService:
                 else None
             ),
             review_note=settlement.review_note,
-            cooperative_returned=settlement.status
-            in {SettlementStatus.REVIEWING, SettlementStatus.SETTLED},
-            receipt_verified=receipt_verified,
+            cooperative_returned=grouped.cooperative_returned,
+            receipt_verified=grouped.receipt_verified,
             receipt_verified_by_name=(
                 self._get_user_display_name(settlement.receipt_verified_by)
                 if settlement.receipt_verified_by
                 else None
             ),
-            investors_paid=investors_paid,
-            investors_paid_at=settlement.investors_paid_at,
+            investors_paid=grouped.investors_paid,
+            investors_paid_at=grouped.investors_paid_at,
             investors_paid_by_name=(
                 self._get_user_display_name(settlement.investors_paid_by)
                 if settlement.investors_paid_by
                 else None
             ),
-            can_report_return=(
-                user.role == UserRole.COOPERATIVE
-                and settlement.status
-                in {
-                    SettlementStatus.ONGOING,
-                    SettlementStatus.PENDING,
-                    SettlementStatus.DISBURSED,
-                    SettlementStatus.REJECTED,
-                }
-            ),
-            can_verify_receipt=(
-                user.role == UserRole.ADMIN
-                and settlement.status == SettlementStatus.REVIEWING
-            ),
-            can_pay_investors=(
-                user.role == UserRole.ADMIN and receipt_verified and not investors_paid
-            ),
+            can_report_return=grouped.can_report_return,
+            can_verify_receipt=grouped.can_verify_receipt,
+            can_pay_investors=grouped.can_pay_investors,
         )
 
     async def report_return(
@@ -862,20 +1104,38 @@ class SettlementService:
             from fastapi import HTTPException, status
 
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You cannot report funds for this cooperative.")
-        if settlement.status == SettlementStatus.SETTLED:
-            from fastapi import HTTPException, status
+        pkg_settlements = (
+            await self.session.execute(
+                select(Settlement).where(Settlement.package_id == settlement.package_id)
+            )
+        ).scalars().all()
+        reportable = [
+            s
+            for s in pkg_settlements
+            if s.status
+            in {
+                SettlementStatus.ONGOING,
+                SettlementStatus.PENDING,
+                SettlementStatus.DISBURSED,
+                SettlementStatus.REJECTED,
+            }
+        ]
+        if not reportable:
+            if settlement.status == SettlementStatus.SETTLED:
+                from fastapi import HTTPException, status
 
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This settlement is already settled.")
-        if settlement.status == SettlementStatus.REVIEWING:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This settlement is already settled.")
             from fastapi import HTTPException, status
 
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This return is already awaiting admin verification.")
 
-        settlement.status = SettlementStatus.REVIEWING
-        settlement.return_reported_at = datetime.now(timezone.utc)
-        settlement.returned_by_id = actor.id
-        settlement.return_note = payload.note
-        settlement.review_note = None
+        now = datetime.now(timezone.utc)
+        for s in reportable:
+            s.status = SettlementStatus.REVIEWING
+            s.return_reported_at = now
+            s.returned_by_id = actor.id
+            s.return_note = payload.note
+            s.review_note = None
         admin_ids = (await self.session.execute(
             select(User.id).where(User.role == UserRole.ADMIN)
         )).scalars().all()
@@ -919,28 +1179,48 @@ class SettlementService:
         settlement = (await self.session.execute(query)).scalars().first()
         if not settlement:
             raise ValueError("Settlement record not found.")
-        if settlement.status != SettlementStatus.REVIEWING:
+        pkg_reviewing = (
+            await self.session.execute(
+                select(Settlement)
+                .options(
+                    selectinload(Settlement.package).selectinload(Package.disbursements),
+                    selectinload(Settlement.package)
+                    .selectinload(Package.investments)
+                    .selectinload(Investment.investor),
+                    selectinload(Settlement.disbursement),
+                )
+                .where(
+                    Settlement.package_id == settlement.package_id,
+                    Settlement.status == SettlementStatus.REVIEWING,
+                )
+            )
+        ).scalars().unique().all()
+        if not pkg_reviewing:
             from fastapi import HTTPException, status
 
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This settlement has not been reported for receipt verification.")
 
-        settlement.review_note = payload.note
-        if payload.received:
-            settlement.status = SettlementStatus.SETTLED
-            settlement.date_settled = datetime.now(timezone.utc)
-            settlement.receipt_verified_by_id = actor.id
-            settlement.recorded_by_id = actor.id
+        now = datetime.now(timezone.utc)
+        for s in pkg_reviewing:
+            s.review_note = payload.note
+            if payload.received:
+                s.status = SettlementStatus.SETTLED
+                s.date_settled = now
+                s.receipt_verified_by_id = actor.id
+                s.recorded_by_id = actor.id
+                if s.disbursement and s.disbursement.status == DisbursementStatus.DISBURSED:
+                    s.disbursement.status = DisbursementStatus.COMPLETED
+            else:
+                s.status = SettlementStatus.REJECTED
+                s.date_settled = None
+                s.receipt_verified_by_id = None
 
-            # Mark the linked disbursement as COMPLETED once its repayment is verified.
-            if settlement.disbursement and settlement.disbursement.status == DisbursementStatus.DISBURSED:
-                settlement.disbursement.status = DisbursementStatus.COMPLETED
-
-            if payload.pay_investors_now:
-                await self._credit_investors_for_settlement(settlement, actor)
-        else:
-            settlement.status = SettlementStatus.REJECTED
-            settlement.date_settled = None
-            settlement.receipt_verified_by_id = None
+        if payload.received and payload.pay_investors_now:
+            await self._credit_package_investors_single_tx(
+                package=settlement.package,
+                settlements=list(pkg_reviewing),
+                admin=actor,
+            )
 
         recipients = {settlement.package.cooperative_id}
         recipients.update((await self.session.execute(
@@ -1143,6 +1423,228 @@ class SettlementService:
 
         return payout_items
 
+    async def _credit_package_investors_single_tx(
+        self,
+        *,
+        package: Package,
+        settlements: List[Settlement],
+        admin: User,
+        target_investment_id: Optional[uuid.UUID] = None,
+    ) -> List[InvestorPayoutItemSchema]:
+        """
+        Consolidate all verified unpaid settlements on a package into ONE SINGLE
+        wallet transaction per investor (principal + net investor interest),
+        instead of creating one tiny payout transaction per tranche/farmer.
+        """
+        from fastapi import HTTPException, status
+
+        verified = [
+            s
+            for s in settlements
+            if s.status == SettlementStatus.SETTLED
+            and s.receipt_verified_by_id is not None
+        ]
+        if not verified:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Settlement receipt must be verified by an admin before paying investors.",
+            )
+
+        package_amount = Decimal(str(package.fund_amount or 0))
+        if package_amount <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Package fund amount is invalid for settlement payout calculation.",
+            )
+
+        all_investments = [
+            inv
+            for inv in (package.investments or [])
+            if inv.status != InvestmentStatus.REPAID
+            or (target_investment_id is not None and inv.id == target_investment_id)
+        ]
+        if not all_investments:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No active investor positions found to settle for this package.",
+            )
+
+        target_investments = (
+            [inv for inv in all_investments if inv.id == target_investment_id]
+            if target_investment_id is not None
+            else all_investments
+        )
+        if not target_investments:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Investment not found on this package.",
+            )
+
+        # Load ALL verified settlements for this package to compute exact total owed vs already paid
+        all_pkg_settlements = (
+            await self.session.execute(
+                select(Settlement).where(Settlement.package_id == package.id)
+            )
+        ).scalars().all()
+        all_verified_pkg = [
+            s
+            for s in all_pkg_settlements
+            if s.status == SettlementStatus.SETTLED
+            and s.receipt_verified_by_id is not None
+        ]
+        verified_principal_total = sum(
+            (Decimal(str(s.amount_settled or 0)) for s in all_verified_pkg),
+            Decimal("0.00"),
+        )
+        net_roi_rate = Decimal(str(self._net_settlement_percentage(package))) / Decimal("100")
+        net_multiplier = Decimal("1") + net_roi_rate
+
+        paid_totals = await self._load_paid_totals_by_investment(
+            [inv.id for inv in all_investments]
+        )
+
+        payout_items: List[InvestorPayoutItemSchema] = []
+        now = datetime.now(timezone.utc)
+
+        for investment in target_investments:
+            inv_amount = Decimal(str(investment.amount or 0))
+            share_ratio = verified_principal_total / package_amount
+            owed_principal = (inv_amount * share_ratio).quantize(Decimal("0.01"))
+            owed_interest = (owed_principal * net_roi_rate).quantize(Decimal("0.01"))
+            owed_total = (owed_principal + owed_interest).quantize(Decimal("0.01"))
+
+            already_paid = paid_totals.get(investment.id, Decimal("0.00"))
+            payable_total = (owed_total - already_paid).quantize(Decimal("0.01"))
+            if payable_total <= Decimal("0.00"):
+                continue
+
+            if net_multiplier > 0:
+                principal_share = (payable_total / net_multiplier).quantize(Decimal("0.01"))
+            else:
+                principal_share = payable_total
+            interest_share = (payable_total - principal_share).quantize(Decimal("0.01"))
+
+            tx_ref = self._investment_payout_tx_ref(investment.id)
+            wallet = await self._get_or_create_investor_wallet(investment.investor_id)
+            current_available = Decimal(str(wallet.available_balance or 0))
+            current_locked = Decimal(str(wallet.locked_funds or 0))
+
+            new_available = (current_available + payable_total).quantize(Decimal("0.01"))
+            new_locked = max(
+                current_locked - principal_share, Decimal("0.00")
+            ).quantize(Decimal("0.01"))
+            wallet.available_balance = new_available
+            wallet.locked_funds = new_locked
+
+            tx = Transaction(
+                wallet_id=wallet.id,
+                reference=tx_ref,
+                amount=payable_total,
+                description=(
+                    f"Settled investment payout (Principal ₦{principal_share:,.2f} + "
+                    f"Interest ₦{interest_share:,.2f}) from '{package.title}'"
+                ),
+                type=TransactionType.RETURN,
+                status=TransactionStatus.COMPLETED,
+            )
+            self.session.add(tx)
+            await self.session.flush()
+            paid_totals[investment.id] = (already_paid + payable_total).quantize(Decimal("0.01"))
+
+            add_notification(
+                self.session,
+                investment.investor_id,
+                "Settled funds credited to wallet",
+                (
+                    f"₦{payable_total:,.2f} (Principal ₦{principal_share:,.2f} + "
+                    f"Interest ₦{interest_share:,.2f}) from '{package.title}' has been "
+                    f"credited to your wallet and is ready for withdrawal."
+                ),
+                "SETTLEMENT_PAYOUT_CREDITED",
+                actor_id=admin.id,
+                entity_type="transaction",
+                entity_id=tx.id,
+                link="/wallet/overview",
+            )
+            add_audit_log(
+                self.session,
+                actor=admin,
+                action="Investor settlement paid to wallet",
+                description=(
+                    f"Paid ₦{payable_total:,.2f} (Principal ₦{principal_share:,.2f} + "
+                    f"Interest ₦{interest_share:,.2f}) to investor for '{package.title}'"
+                ),
+                category="Settlement",
+                entity_type="investment",
+                entity_id=investment.id,
+            )
+
+            investor = investment.investor
+            investor_name = (
+                self._get_user_display_name(investor)
+                if investor
+                else str(investment.investor_id)
+            )
+            payout_items.append(
+                InvestorPayoutItemSchema(
+                    investor_id=investment.investor_id,
+                    investor_name=investor_name,
+                    principal_amount=principal_share,
+                    interest_amount=interest_share,
+                    total_credited=payable_total,
+                    new_available_balance=new_available,
+                    transaction_reference=tx_ref,
+                )
+            )
+
+        if not payout_items:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Investors have already been paid for all verified settlements on this package.",
+            )
+
+        # Stamp investors_paid_at on verified settlements once EVERY active investor on the package has been paid
+        all_investors_covered = True
+        for inv in all_investments:
+            inv_amt = Decimal(str(inv.amount or 0))
+            inv_owed = (
+                (inv_amt * (verified_principal_total / package_amount)).quantize(Decimal("0.01"))
+                * net_multiplier
+            ).quantize(Decimal("0.01"))
+            if paid_totals.get(inv.id, Decimal("0.00")) + Decimal("0.01") < inv_owed:
+                all_investors_covered = False
+                break
+
+        if all_investors_covered:
+            for s in all_verified_pkg:
+                if s.investors_paid_at is None:
+                    s.investors_paid_at = now
+                    s.investors_paid_by_id = admin.id
+
+        await self.session.flush()
+
+        # Close out package & investments if 100% disbursed and all settlements verified & paid
+        released_total = sum(
+            float(d.amount or 0.0)
+            for d in (package.disbursements or [])
+            if d.tranche_number is not None
+            and d.status in {DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED}
+        )
+        if (
+            all_pkg_settlements
+            and released_total + 0.01 >= float(package.fund_amount or 0.0)
+            and all(
+                s.status == SettlementStatus.SETTLED and s.investors_paid_at is not None
+                for s in all_pkg_settlements
+            )
+        ):
+            package.status = PackageStatus.COMPLETED
+            for inv in package.investments or []:
+                if inv.status != InvestmentStatus.REPAID:
+                    inv.status = InvestmentStatus.REPAID
+
+        return payout_items
+
     async def get_settlements_ready_for_investor_payout(
         self,
         admin: User,
@@ -1175,17 +1677,28 @@ class SettlementService:
                     Settlement.reference.ilike(term),
                 )
             )
-        count_stmt = select(func.count()).select_from(query.order_by(None).subquery())
-        total = int((await self.session.execute(count_stmt)).scalar_one())
-        offset = (page - 1) * page_size
-        rows = (
-            await self.session.execute(
-                query.order_by(Settlement.date_settled.desc())
-                .offset(offset)
-                .limit(page_size)
-            )
+        all_rows = (
+            await self.session.execute(query.order_by(Settlement.date_settled.desc()))
         ).scalars().unique().all()
-        return [self._list_item(row) for row in rows], total
+
+        grouped: dict[uuid.UUID, List[Settlement]] = {}
+        for row in all_rows:
+            grouped.setdefault(row.package_id, []).append(row)
+
+        all_inv_ids = [
+            inv.id
+            for rows in grouped.values()
+            for inv in (getattr(rows[0].package, "investments", None) or [])
+        ]
+        paid_totals = await self._load_paid_totals_by_investment(list(set(all_inv_ids)))
+
+        items = [
+            self._grouped_list_item(rows, viewer=admin, paid_totals=paid_totals)
+            for rows in grouped.values()
+        ]
+        total = len(items)
+        offset = (page - 1) * page_size
+        return items[offset : offset + page_size], total
 
     async def pay_investors_for_settlement(
         self, settlement_id: uuid.UUID, admin: User
@@ -1212,7 +1725,20 @@ class SettlementService:
         if not settlement:
             raise ValueError("Settlement record not found.")
 
-        payouts = await self._credit_investors_for_settlement(settlement, admin)
+        pkg_verified = (
+            await self.session.execute(
+                select(Settlement).where(
+                    Settlement.package_id == settlement.package_id,
+                    Settlement.status == SettlementStatus.SETTLED,
+                    Settlement.receipt_verified_by_id.is_not(None),
+                )
+            )
+        ).scalars().all()
+        payouts = await self._credit_package_investors_single_tx(
+            package=settlement.package,
+            settlements=list(pkg_verified),
+            admin=admin,
+        )
         await self.session.commit()
         await self.session.refresh(settlement)
 
@@ -1225,7 +1751,7 @@ class SettlementService:
             status="success",
             message=(
                 f"Credited ₦{total_paid:,.2f} (including ₦{total_interest:,.2f} interest) "
-                f"to {len(payouts)} investor wallet(s) as settled funds."
+                f"to {len(payouts)} investor wallet(s) in a single settled payout."
             ),
             settlement_id=settlement.id,
             package_id=settlement.package_id,
@@ -1234,7 +1760,7 @@ class SettlementService:
             total_interest_paid=total_interest,
             total_paid_to_investors=total_paid,
             investors_paid_count=len(payouts),
-            investors_paid_at=settlement.investors_paid_at,
+            investors_paid_at=settlement.investors_paid_at or datetime.now(timezone.utc),
             admin_wallet_new_balance=admin_wallet_balance,
             payouts=payouts,
         )
@@ -1275,11 +1801,12 @@ class SettlementService:
                 detail="No verified unpaid settlements found for this package.",
             )
 
-        all_payouts: List[InvestorPayoutItemSchema] = []
-        package_title = settlements[0].package.title
-        for settlement in settlements:
-            payouts = await self._credit_investors_for_settlement(settlement, admin)
-            all_payouts.extend(payouts)
+        package = settlements[0].package
+        all_payouts = await self._credit_package_investors_single_tx(
+            package=package,
+            settlements=list(settlements),
+            admin=admin,
+        )
 
         await self.session.commit()
 
@@ -1292,10 +1819,10 @@ class SettlementService:
             status="success",
             message=(
                 f"Credited ₦{total_paid:,.2f} across {len(settlements)} verified settlement(s) "
-                f"to investor wallets as settled funds."
+                f"to investor wallets in a single payout per investor."
             ),
             package_id=package_id,
-            package_title=package_title,
+            package_title=package.title,
             settlements_paid_count=len(settlements),
             total_principal_paid=total_principal,
             total_interest_paid=total_interest,
@@ -1313,7 +1840,7 @@ class SettlementService:
         *,
         investment: Investment,
         pkg_settlements: List[Settlement],
-        paid_refs: set[str],
+        paid_total: Decimal,
         viewer: User,
     ) -> InvestmentSettlementListItem:
         package = investment.package
@@ -1342,13 +1869,12 @@ class SettlementService:
         farmers_count = len(farmers_set)
 
         net_roi_rate = Decimal(str(investor_roi_pct)) / Decimal("100")
-        verified_payable = Decimal("0.00")
-        already_paid = Decimal("0.00")
         verified_settlements: List[Settlement] = []
         has_reportable = False
         has_reviewing = False
         has_rejected = False
         latest_date_settled: Optional[datetime] = None
+        verified_principal_total = Decimal("0.00")
 
         for s in pkg_settlements:
             if s.status in {
@@ -1364,22 +1890,28 @@ class SettlementService:
                 has_rejected = True
             if s.status == SettlementStatus.SETTLED and s.receipt_verified_by_id is not None:
                 verified_settlements.append(s)
+                verified_principal_total += Decimal(str(s.amount_settled or 0))
                 if s.date_settled and (
                     latest_date_settled is None or s.date_settled > latest_date_settled
                 ):
                     latest_date_settled = s.date_settled
-                if pkg_fund > 0:
-                    farmer_share = Decimal(str(s.amount_settled or 0)) / pkg_fund
-                    p_share = (inv_amount * farmer_share).quantize(Decimal("0.01"))
-                    i_share = (p_share * net_roi_rate).quantize(Decimal("0.01"))
-                    credit = (p_share + i_share).quantize(Decimal("0.01"))
-                else:
-                    credit = Decimal("0.00")
-                tx_ref = self._payout_tx_ref(s.id, investment.id)
-                if tx_ref in paid_refs or s.investors_paid_at is not None:
-                    already_paid = (already_paid + credit).quantize(Decimal("0.01"))
-                else:
-                    verified_payable = (verified_payable + credit).quantize(Decimal("0.01"))
+
+        if pkg_fund > 0 and verified_principal_total > 0:
+            share_ratio = verified_principal_total / pkg_fund
+            owed_p = (inv_amount * share_ratio).quantize(Decimal("0.01"))
+            owed_i = (owed_p * net_roi_rate).quantize(Decimal("0.01"))
+            total_verified_owed = (owed_p + owed_i).quantize(Decimal("0.01"))
+        else:
+            total_verified_owed = Decimal("0.00")
+
+        already_paid = paid_total.quantize(Decimal("0.01"))
+        if already_paid == Decimal("0.00") and verified_settlements and all(
+            s.investors_paid_at is not None for s in verified_settlements
+        ):
+            already_paid = total_verified_owed
+        verified_payable = max(
+            total_verified_owed - already_paid, Decimal("0.00")
+        ).quantize(Decimal("0.01"))
 
         cooperative_returned = bool(pkg_settlements) and (
             has_reviewing or bool(verified_settlements)
@@ -1527,17 +2059,15 @@ class SettlementService:
         for s in all_settlements:
             settlements_by_pkg.setdefault(s.package_id, []).append(s)
 
-        candidate_refs: List[str] = []
-        for inv in investments:
-            for s in settlements_by_pkg.get(inv.package_id, []):
-                candidate_refs.append(self._payout_tx_ref(s.id, inv.id))
-        paid_refs = await self._load_paid_tx_refs(candidate_refs)
+        paid_totals = await self._load_paid_totals_by_investment(
+            [inv.id for inv in investments]
+        )
 
         items = [
             self._build_investment_settlement_item(
                 investment=inv,
                 pkg_settlements=settlements_by_pkg.get(inv.package_id, []),
-                paid_refs=paid_refs,
+                paid_total=paid_totals.get(inv.id, Decimal("0.00")),
                 viewer=user,
             )
             for inv in investments
@@ -1610,14 +2140,11 @@ class SettlementService:
         investment, pkg_settlements = await self._load_investment_for_settlement(
             investment_id, user
         )
-        candidate_refs = [
-            self._payout_tx_ref(s.id, investment.id) for s in pkg_settlements
-        ]
-        paid_refs = await self._load_paid_tx_refs(candidate_refs)
+        paid_total = await self._investment_already_paid_total(investment.id)
         base = self._build_investment_settlement_item(
             investment=investment,
             pkg_settlements=pkg_settlements,
-            paid_refs=paid_refs,
+            paid_total=paid_total,
             viewer=user,
         )
         farmers = self._build_package_farmers_breakdown(
@@ -1787,12 +2314,17 @@ class SettlementService:
                 ):
                     s.disbursement.status = DisbursementStatus.COMPLETED
                 credited_to_admin += self._amount_due(s)
-                if payload.pay_investors_now:
-                    await self._credit_investors_for_settlement(s, actor)
             else:
                 s.status = SettlementStatus.REJECTED
                 s.date_settled = None
                 s.receipt_verified_by_id = None
+
+        if payload.received and payload.pay_investors_now:
+            await self._credit_package_investors_single_tx(
+                package=package,
+                settlements=reviewing,
+                admin=actor,
+            )
 
         recipients = {package.cooperative_id}
         recipients.update(inv.investor_id for inv in (package.investments or []))
@@ -1877,160 +2409,33 @@ class SettlementService:
             )
 
         package = investment.package
-        package_amount = Decimal(str(package.fund_amount or 0))
-        if package_amount <= 0:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Package fund amount is invalid for settlement payout calculation.",
-            )
-
-        candidate_refs = [
-            self._payout_tx_ref(s.id, investment.id) for s in verified_settlements
-        ]
-        paid_refs = await self._load_paid_tx_refs(candidate_refs)
-        unpaid_for_inv = [
-            s
-            for s in verified_settlements
-            if self._payout_tx_ref(s.id, investment.id) not in paid_refs
-            and s.investors_paid_at is None
-        ]
-        if not unpaid_for_inv:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="This investor has already been paid for all verified settlements on this investment.",
-            )
-
-        inv_amount = Decimal(str(investment.amount or 0)).quantize(Decimal("0.01"))
-        net_roi_rate = Decimal(str(self._net_settlement_percentage(package))) / Decimal("100")
-        wallet = await self._get_or_create_investor_wallet(investment.investor_id)
-        now = datetime.now(timezone.utc)
-
-        total_principal = Decimal("0.00")
-        total_interest = Decimal("0.00")
-        total_credited = Decimal("0.00")
-        created_refs: List[str] = []
-
-        for s in unpaid_for_inv:
-            farmer_share = Decimal(str(s.amount_settled or 0)) / package_amount
-            principal_share = (inv_amount * farmer_share).quantize(Decimal("0.01"))
-            interest_share = (principal_share * net_roi_rate).quantize(Decimal("0.01"))
-            credit = (principal_share + interest_share).quantize(Decimal("0.01"))
-            tx_ref = self._payout_tx_ref(s.id, investment.id)
-
-            current_available = Decimal(str(wallet.available_balance or 0))
-            current_locked = Decimal(str(wallet.locked_funds or 0))
-            wallet.available_balance = (current_available + credit).quantize(Decimal("0.01"))
-            wallet.locked_funds = max(
-                current_locked - principal_share, Decimal("0.00")
-            ).quantize(Decimal("0.01"))
-
-            tx = Transaction(
-                wallet_id=wallet.id,
-                reference=tx_ref,
-                amount=credit,
-                description=(
-                    f"Settled funds (Principal ₦{principal_share:,.2f} + "
-                    f"Interest ₦{interest_share:,.2f}) from '{package.title}'"
-                ),
-                type=TransactionType.RETURN,
-                status=TransactionStatus.COMPLETED,
-            )
-            self.session.add(tx)
-            await self.session.flush()
-
-            total_principal += principal_share
-            total_interest += interest_share
-            total_credited += credit
-            created_refs.append(tx_ref)
-            paid_refs.add(tx_ref)
-
-            # Check if every active investor on this package has now been paid for this settlement
-            all_inv_refs = [
-                self._payout_tx_ref(s.id, inv.id)
-                for inv in (package.investments or [])
-                if inv.status != InvestmentStatus.REPAID or inv.id == investment.id
-            ]
-            all_paid_for_s = await self._load_paid_tx_refs(all_inv_refs)
-            if all(ref in all_paid_for_s for ref in all_inv_refs):
-                s.investors_paid_at = now
-                s.investors_paid_by_id = admin.id
-
-        add_notification(
-            self.session,
-            investment.investor_id,
-            "Settled funds credited to wallet",
-            (
-                f"₦{total_credited:,.2f} (Principal ₦{total_principal:,.2f} + "
-                f"Interest ₦{total_interest:,.2f}) from '{package.title}' has been "
-                f"credited to your wallet and is ready for withdrawal."
-            ),
-            "SETTLEMENT_PAYOUT_CREDITED",
-            actor_id=admin.id,
-            entity_type="investment",
-            entity_id=investment.id,
-            link="/wallet/overview",
+        payouts = await self._credit_package_investors_single_tx(
+            package=package,
+            settlements=verified_settlements,
+            admin=admin,
+            target_investment_id=investment.id,
         )
-        add_audit_log(
-            self.session,
-            actor=admin,
-            action="Investor settlement paid to wallet",
-            description=(
-                f"Paid ₦{total_credited:,.2f} (Principal ₦{total_principal:,.2f} + "
-                f"Interest ₦{total_interest:,.2f}) to investor for '{package.title}'"
-            ),
-            category="Settlement",
-            entity_type="investment",
-            entity_id=investment.id,
-        )
-
-        await self.session.flush()
-
-        # Close out package & investments if 100% disbursed and all settlements verified & paid
-        released_total = sum(
-            float(d.amount or 0.0)
-            for d in (package.disbursements or [])
-            if d.tranche_number is not None
-            and d.status in {DisbursementStatus.DISBURSED, DisbursementStatus.COMPLETED}
-        )
-        if (
-            pkg_settlements
-            and released_total + 0.01 >= float(package.fund_amount or 0.0)
-            and all(
-                s.status == SettlementStatus.SETTLED and s.investors_paid_at is not None
-                for s in pkg_settlements
-            )
-        ):
-            package.status = PackageStatus.COMPLETED
-            for inv in package.investments or []:
-                if inv.status != InvestmentStatus.REPAID:
-                    inv.status = InvestmentStatus.REPAID
+        payout = payouts[0]
 
         await self.session.commit()
         admin_balance = await self._get_admin_wallet_available_balance()
-        investor_name = (
-            self._get_user_display_name(investment.investor)
-            if investment.investor
-            else str(investment.investor_id)
-        )
 
         return InvestmentInvestorPayoutResponse(
             status="success",
             message=(
-                f"Moved ₦{total_credited:,.2f} (Principal ₦{total_principal:,.2f} + "
-                f"Interest ₦{total_interest:,.2f}) to {investor_name}'s wallet."
+                f"Moved ₦{payout.total_credited:,.2f} (Principal ₦{payout.principal_amount:,.2f} + "
+                f"Interest ₦{payout.interest_amount:,.2f}) to {payout.investor_name}'s wallet."
             ),
             investment_id=investment.id,
             investor_id=investment.investor_id,
-            investor_name=investor_name,
+            investor_name=payout.investor_name,
             package_id=package.id,
             package_title=package.title,
-            settlements_paid_count=len(unpaid_for_inv),
-            principal_paid=total_principal.quantize(Decimal("0.01")),
-            interest_paid=total_interest.quantize(Decimal("0.01")),
-            total_credited=total_credited.quantize(Decimal("0.01")),
-            investor_new_available_balance=Decimal(
-                str(wallet.available_balance or 0)
-            ).quantize(Decimal("0.01")),
+            settlements_paid_count=len(verified_settlements),
+            principal_paid=payout.principal_amount,
+            interest_paid=payout.interest_amount,
+            total_credited=payout.total_credited,
+            investor_new_available_balance=payout.new_available_balance,
             admin_wallet_new_balance=admin_balance,
-            transaction_references=created_refs,
+            transaction_references=[payout.transaction_reference],
         )
