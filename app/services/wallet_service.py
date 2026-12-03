@@ -65,7 +65,6 @@ class WalletService:
     async def resolve_bank_account(
         self, user: User, payload: ResolveAccountRequestSchema
     ) -> dict:
-        self._verify_investor_role(user)
         account_data = await resolve_account_number(
             account_number=payload.account_number,
             bank_code=payload.bank_code,

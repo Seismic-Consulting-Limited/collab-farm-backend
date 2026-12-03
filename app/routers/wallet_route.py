@@ -17,7 +17,7 @@ from app.services.wallet_service import WalletService
 from app.users import current_active_user
 from app.utils.dependencies import require_approved_investor
 
-router = APIRouter(prefix="/wallet", tags=["Investors Wallet"], dependencies=[Depends(require_approved_investor)])
+router = APIRouter(prefix="/wallet", tags=["Investors Wallet"])
 
 
 @router.post(
@@ -35,7 +35,11 @@ async def resolve_bank_account(
     )
 
 
-@router.post("/fund/initialize", status_code=status.HTTP_200_OK)
+@router.post(
+    "/fund/initialize",
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_approved_investor)],
+)
 async def initialize_wallet_funding(
     payload: FundWalletSchema,
     user: User = Depends(current_active_user),
@@ -46,7 +50,11 @@ async def initialize_wallet_funding(
     )
 
 
-@router.get("/verify/{reference}", status_code=status.HTTP_200_OK)
+@router.get(
+    "/verify/{reference}",
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_approved_investor)],
+)
 async def verify_wallet_funding(
     reference: str,
     user: User = Depends(current_active_user),
@@ -57,7 +65,11 @@ async def verify_wallet_funding(
     )
 
 
-@router.get("/overview", response_model=WalletOverviewResponse)
+@router.get(
+    "/overview",
+    response_model=WalletOverviewResponse,
+    dependencies=[Depends(require_approved_investor)],
+)
 async def get_wallet_overview(
     user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session),
@@ -65,7 +77,11 @@ async def get_wallet_overview(
     return await WalletService(session).get_overview(user=user)
 
 
-@router.get("/transactions", response_model=List[TransactionRead])
+@router.get(
+    "/transactions",
+    response_model=List[TransactionRead],
+    dependencies=[Depends(require_approved_investor)],
+)
 async def get_wallet_transactions(
     crop_type: Optional[str] = None,
     limit: int = 20,
@@ -82,6 +98,7 @@ async def get_wallet_transactions(
     "/withdraw",
     response_model=WithdrawalResponseSchema,
     status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_approved_investor)],
 )
 async def withdraw_funds(
     payload: WithdrawalRequestSchema,

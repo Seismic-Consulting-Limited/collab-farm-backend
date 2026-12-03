@@ -147,7 +147,18 @@ async def test_kyc_approval_gates_investor_and_cooperative(
     inv_hdrs = await login_headers(async_client, "unverified.investor@collabfarm.com")
     coop_hdrs = await login_headers(async_client, "unverified.coop@collabfarm.com")
 
-    # 1. Investor is blocked from wallet & dashboard before KYC approval
+    # 1. Investor is blocked from wallet & dashboard before KYC approval,
+    #    but ANY authenticated role (unapproved investor, cooperative, admin) can resolve bank accounts.
+    for hdrs in (inv_hdrs, coop_hdrs, admin_hdrs):
+        resolve_res = await async_client.post(
+            "/wallet/resolve-account",
+            headers=hdrs,
+            json={"account_number": "0123456789", "bank_code": "044"},
+        )
+        assert resolve_res.status_code == 200, resolve_res.text
+        assert resolve_res.json()["account_number"] == "0123456789"
+        assert resolve_res.json()["account_name"]
+
     blocked_wallet = await async_client.get("/wallet/overview", headers=inv_hdrs)
     assert blocked_wallet.status_code == 403
     assert blocked_wallet.json()["detail"]["code"] == "PROFILE_VERIFICATION_REQUIRED"
