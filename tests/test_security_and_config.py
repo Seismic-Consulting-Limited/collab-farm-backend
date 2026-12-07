@@ -95,6 +95,7 @@ class TestSecurityAndConfig(unittest.IsolatedAsyncioTestCase):
         import app.models.disbursement_model  # noqa: F401
         import app.models.farmer_model  # noqa: F401
         import app.models.notification_model  # noqa: F401
+        import app.models.agreement_model  # noqa: F401
         import app.models.audit_log_model  # noqa: F401
         import app.models.package_model  # noqa: F401
         import app.models.profile_model  # noqa: F401
@@ -123,6 +124,7 @@ class TestSecurityAndConfig(unittest.IsolatedAsyncioTestCase):
             "complaint_actions",
             "notifications",
             "audit_logs",
+            "investment_agreements",
         }
         self.assertTrue(expected_tables.issubset(set(Base.metadata.tables.keys())))
 

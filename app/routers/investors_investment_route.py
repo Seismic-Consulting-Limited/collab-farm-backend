@@ -1,6 +1,6 @@
 import uuid
 from typing import Optional
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_async_session
@@ -27,11 +27,28 @@ router = APIRouter(prefix="/investments", tags=["Investors Investments"], depend
 async def create_investment(
     package_id: uuid.UUID,
     payload: InvestmentCreateRequest,
+    request: Request,
     user: User = Depends(current_active_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    forwarded = request.headers.get("x-forwarded-for")
+    client_ip = (
+        forwarded.split(",")[0].strip()
+        if forwarded
+        else (request.client.host if request.client else None)
+    )
     return await InvestmentService(db).process_investment(
-        user=user, package_id=package_id, investment_amount=payload.amount
+        user=user,
+        package_id=package_id,
+        investment_amount=payload.amount,
+        agreement_id=payload.agreement_id,
+        accepted_terms=payload.accepted_terms,
+        accepted_risk_disclosure=payload.accepted_risk_disclosure,
+        agreement_version=payload.agreement_version,
+        acknowledged_risks=payload.acknowledged_risks,
+        agreement_summary=payload.agreement_summary,
+        ip_address=client_ip,
+        user_agent=request.headers.get("user-agent"),
     )
 
 

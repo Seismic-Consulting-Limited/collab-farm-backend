@@ -26,6 +26,7 @@ import app.models.settlement_model
 import app.models.complaint_model
 import app.models.notification_model
 import app.models.audit_log_model
+import app.models.agreement_model
 
 # Alembic Config object
 config = context.config

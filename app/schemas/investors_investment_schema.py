@@ -6,6 +6,33 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class InvestmentCreateRequest(BaseModel):
     amount: float = Field(..., gt=0, description="Amount to invest; must meet the package minimum.")
+    agreement_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="ID of a pre-accepted agreement from POST /agreements (two-step flow).",
+    )
+    accepted_terms: bool = Field(
+        default=False,
+        description="Set to true when accepting investment terms inline during confirmation.",
+    )
+    accepted_risk_disclosure: bool = Field(
+        default=False,
+        description="Set to true when accepting risk disclosures inline during confirmation.",
+    )
+    agreement_version: str = Field(
+        default="1.0",
+        min_length=1,
+        max_length=40,
+        description="Agreement & risk disclosure version presented by the frontend.",
+    )
+    acknowledged_risks: List[str] = Field(
+        default_factory=list,
+        description="Optional list of specific risk disclosures acknowledged by the investor.",
+    )
+    agreement_summary: Optional[str] = Field(
+        default=None,
+        max_length=2000,
+        description="Optional summary/snapshot text from frontend.",
+    )
 
 
 class InvestmentResponse(BaseModel):
@@ -18,6 +45,8 @@ class InvestmentResponse(BaseModel):
     expected_returns: float
     due_date: Optional[datetime] = None
     status: str
+    agreement_id: Optional[uuid.UUID] = None
+    agreement_reference: Optional[str] = None
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
@@ -106,5 +135,7 @@ class InvestorInvestmentDetailResponse(BaseModel):
     investment_progress: Optional[InvestmentProgressResponse] = None
     package_progress: PackageFundingProgress
     settlement_info: SettlementInformation
+    agreement_id: Optional[uuid.UUID] = None
+    agreement_reference: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)

@@ -465,14 +465,14 @@ async def test_wallet_funding_and_investment_accounting(
     too_low = await async_client.post(
         f"/investments/{pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 100000.0},
+        json={"amount": 100000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert too_low.status_code == 400
 
     too_high = await async_client.post(
         f"/investments/{pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 700000.0},
+        json={"amount": 700000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert too_high.status_code == 400
 
@@ -480,7 +480,7 @@ async def test_wallet_funding_and_investment_accounting(
     invest_res = await async_client.post(
         f"/investments/{pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 500000.0},
+        json={"amount": 500000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert invest_res.status_code == 201, invest_res.text
     investment_id = invest_res.json()["id"]
@@ -493,7 +493,7 @@ async def test_wallet_funding_and_investment_accounting(
     dup_inv = await async_client.post(
         f"/investments/{pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 500000.0},
+        json={"amount": 500000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert dup_inv.status_code == 400
 
@@ -593,7 +593,7 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     inv_res = await async_client.post(
         f"/investments/{pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 500000.0},
+        json={"amount": 500000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert inv_res.status_code == 201, inv_res.text
 
@@ -999,7 +999,7 @@ async def test_expired_funding_date_closes_package_visible_but_blocks_investment
     blocked_invest = await async_client.post(
         f"/investments/{expired_pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 500000.0},
+        json={"amount": 500000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert blocked_invest.status_code == 400
     assert "closed" in blocked_invest.json()["detail"].lower()
@@ -1007,7 +1007,7 @@ async def test_expired_funding_date_closes_package_visible_but_blocks_investment
     blocked_late = await async_client.post(
         f"/investments/{late_pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 500000.0},
+        json={"amount": 500000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert blocked_late.status_code == 400
     assert "closed" in blocked_late.json()["detail"].lower()
@@ -1016,7 +1016,7 @@ async def test_expired_funding_date_closes_package_visible_but_blocks_investment
     ok_invest = await async_client.post(
         f"/investments/{open_pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 500000.0},
+        json={"amount": 500000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert ok_invest.status_code == 201, ok_invest.text
 
@@ -1110,7 +1110,7 @@ async def test_cooperative_tranche_disbursement_and_milestone_approval_lifecycle
     await async_client.post(
         f"/investments/{pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 1000000.0},
+        json={"amount": 1000000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
 
     # Investors cannot request cooperative disbursements or submit milestones (403)
@@ -1414,7 +1414,7 @@ async def test_admin_milestone_approval_router_flow(
     inv_invest = await async_client.post(
         f"/investments/{pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 500000.0},
+        json={"amount": 500000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert inv_invest.status_code == 201, inv_invest.text
 
@@ -1648,7 +1648,7 @@ async def test_admin_disbursement_wallet_and_paystack_payout_flow(
     inv_res = await async_client.post(
         f"/investments/{pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 1000000.0},
+        json={"amount": 1000000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert inv_res.status_code == 201, inv_res.text
 
@@ -1871,7 +1871,7 @@ async def test_admin_dashboard_endpoints_end_to_end(
         await async_client.post(
             f"/investments/{active_pkg_id}",
             headers=inv_hdrs,
-            json={"amount": 1000000.0},
+            json={"amount": 1000000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
         )
     ).status_code == 201
     assert (
@@ -2106,7 +2106,7 @@ async def test_multi_farmer_tranche_disbursements_only_no_total_amount_rows(
     inv_res = await async_client.post(
         f"/investments/{pkg_id}",
         headers=inv_hdrs,
-        json={"amount": 1000000.0},
+        json={"amount": 1000000.0, "accepted_terms": True, "accepted_risk_disclosure": True},
     )
     assert inv_res.status_code == 201, inv_res.text
 
@@ -2341,7 +2341,7 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     await db_session.commit()
 
     r1 = await async_client.post(
-        f"/investments/{pkg_id}", headers=inv1_hdrs, json={"amount": 1000000.0}
+        f"/investments/{pkg_id}", headers=inv1_hdrs, json={"amount": 1000000.0, "accepted_terms": True, "accepted_risk_disclosure": True}
     )
     assert r1.status_code == 201, r1.text
     inv1_id = r1.json()["id"]
@@ -2367,7 +2367,7 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
         json={"action": "APPROVE"},
     )
     r2 = await async_client.post(
-        f"/investments/{pkg2_id}", headers=inv2_hdrs, json={"amount": 500000.0}
+        f"/investments/{pkg2_id}", headers=inv2_hdrs, json={"amount": 500000.0, "accepted_terms": True, "accepted_risk_disclosure": True}
     )
     assert r2.status_code == 201, r2.text
     inv2_id = r2.json()["id"]
@@ -2617,7 +2617,7 @@ async def test_patch_disbursement_status_disburses_all_sibling_rows_and_heals_pa
     await db_session.commit()
     assert (
         await async_client.post(
-            f"/investments/{pkg_id}", headers=inv_hdrs, json={"amount": 100000.0}
+            f"/investments/{pkg_id}", headers=inv_hdrs, json={"amount": 100000.0, "accepted_terms": True, "accepted_risk_disclosure": True}
         )
     ).status_code == 201
 
@@ -2738,6 +2738,279 @@ async def test_patch_disbursement_status_disburses_all_sibling_rows_and_heals_pa
     final_list = await async_client.get("/disbursements", headers=admin_hdrs)
     assert final_list.json()["items"][0]["status"] == "DISBURSED"
     assert final_list.json()["items"][0]["pending_amount"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_investment_agreement_enforcement_and_history_flow(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    from app.models.wallet_model import Wallet
+
+    await create_user_in_db(
+        db_session, email="admin.agr@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.agr@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop.id,
+        cooperative_name="Kano Agro Coop",
+        account_number="0123456789",
+        bank_name="Access Bank",
+        account_name="Kano Agro Coop Account",
+    )
+    inv_a = await create_user_in_db(
+        db_session,
+        email="inva.agr@collabfarm.com",
+        role=UserRole.INVESTOR,
+        first_name="Sadiq",
+        last_name="Musa",
+        verification_status=VerificationStatus.APPROVED,
+    )
+    inv_b = await create_user_in_db(
+        db_session,
+        email="invb.agr@collabfarm.com",
+        role=UserRole.INVESTOR,
+        first_name="Ngozi",
+        last_name="Obi",
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Yusuf Garba", nin="77777777771"
+    )
+
+    admin_hdrs = await login_headers(async_client, "admin.agr@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.agr@collabfarm.com")
+    inva_hdrs = await login_headers(async_client, "inva.agr@collabfarm.com")
+    invb_hdrs = await login_headers(async_client, "invb.agr@collabfarm.com")
+
+    # Create & approve 2 packages
+    pkg1_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer.id,
+            title="Kano Rice Cycle 1",
+            fund_amount=200000.0,
+            minimum_funding_target=100000.0,
+            maximum_investment=200000.0,
+            minimum_investment=100000.0,
+            farmers=[{"farmer_id": str(farmer.id), "allocated_amount": 200000.0}],
+        ),
+    )
+    pkg2_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer.id,
+            title="Kano Maize Cycle 2",
+            fund_amount=300000.0,
+            minimum_funding_target=150000.0,
+            maximum_investment=300000.0,
+            minimum_investment=150000.0,
+            farmers=[{"farmer_id": str(farmer.id), "allocated_amount": 300000.0}],
+        ),
+    )
+    pkg1_id = pkg1_res.json()["id"]
+    pkg2_id = pkg2_res.json()["id"]
+    for pid in (pkg1_id, pkg2_id):
+        await async_client.patch(
+            f"/admin/packages/{pid}/review",
+            headers=admin_hdrs,
+            json={"action": "APPROVE"},
+        )
+
+    db_session.add_all(
+        [
+            Wallet(
+                user_id=inv_a.id,
+                available_balance=1000000.0,
+                locked_funds=0.0,
+                actively_distributed=0.0,
+            ),
+            Wallet(
+                user_id=inv_b.id,
+                available_balance=1000000.0,
+                locked_funds=0.0,
+                actively_distributed=0.0,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    # 1. Investing WITHOUT accepting agreement is BLOCKED (400) and wallet balance stays untouched
+    no_agr = await async_client.post(
+        f"/investments/{pkg1_id}",
+        headers=inva_hdrs,
+        json={"amount": 200000.0},
+    )
+    assert no_agr.status_code == 400
+    assert "accept the investment terms and risk disclosures" in no_agr.json()["detail"].lower()
+
+    # Partial acceptance (terms only, risk disclosure false) is ALSO BLOCKED (400)
+    partial_agr = await async_client.post(
+        f"/investments/{pkg1_id}",
+        headers=inva_hdrs,
+        json={
+            "amount": 200000.0,
+            "accepted_terms": True,
+            "accepted_risk_disclosure": False,
+        },
+    )
+    assert partial_agr.status_code == 400
+
+    # Pre-accepting with either flag False on POST /agreements is BLOCKED (400)
+    bad_pre_agr = await async_client.post(
+        "/agreements",
+        headers=inva_hdrs,
+        json={
+            "package_id": pkg1_id,
+            "amount": 200000.0,
+            "accepted_terms": True,
+            "accepted_risk_disclosure": False,
+        },
+    )
+    assert bad_pre_agr.status_code == 400
+
+    # Wallet balance still 1,000,000 NGN
+    w_check = await async_client.get("/wallet/overview", headers=inva_hdrs)
+    assert float(w_check.json()["available_balance"]) == 1000000.0
+
+    # 2. Pattern A (Two-step flow): POST /agreements -> GET /agreements/status/{pkg1_id} -> POST /investments/{pkg1_id} with agreement_id
+    pre_status = await async_client.get(
+        f"/agreements/status/{pkg1_id}", headers=inva_hdrs
+    )
+    assert pre_status.status_code == 200
+    assert pre_status.json()["has_active_agreement"] is False
+
+    accept_res = await async_client.post(
+        "/agreements",
+        headers=inva_hdrs,
+        json={
+            "package_id": pkg1_id,
+            "amount": 200000.0,
+            "accepted_terms": True,
+            "accepted_risk_disclosure": True,
+            "agreement_version": "2.0",
+            "acknowledged_risks": ["crop_failure", "weather_risk", "market_volatility"],
+            "agreement_summary": "Accepted standard agricultural investment risks",
+        },
+    )
+    assert accept_res.status_code == 201, accept_res.text
+    agr1 = accept_res.json()
+    agr1_id = agr1["id"]
+    assert agr1["reference"].startswith("AGR-")
+    assert agr1["is_invested"] is False
+    assert agr1["agreement_version"] == "2.0"
+    assert len(agr1["acknowledged_risks"]) == 3
+
+    post_status = await async_client.get(
+        f"/agreements/status/{pkg1_id}", headers=inva_hdrs
+    )
+    assert post_status.json()["has_active_agreement"] is True
+    assert post_status.json()["agreement_id"] == agr1_id
+
+    # Investor B cannot use Investor A's agreement_id (403)
+    stolen_agr = await async_client.post(
+        f"/investments/{pkg1_id}",
+        headers=invb_hdrs,
+        json={"amount": 200000.0, "agreement_id": agr1_id},
+    )
+    assert stolen_agr.status_code == 403
+
+    # Investor A cannot use pkg1's agreement_id for pkg2 (400)
+    wrong_pkg = await async_client.post(
+        f"/investments/{pkg2_id}",
+        headers=inva_hdrs,
+        json={"amount": 300000.0, "agreement_id": agr1_id},
+    )
+    assert wrong_pkg.status_code == 400
+
+    # Investor A confirms investment in pkg1 using agr1_id -> succeeds & links agreement!
+    inv1_res = await async_client.post(
+        f"/investments/{pkg1_id}",
+        headers=inva_hdrs,
+        json={"amount": 200000.0, "agreement_id": agr1_id},
+    )
+    assert inv1_res.status_code == 201, inv1_res.text
+    inv1_body = inv1_res.json()
+    inv1_id = inv1_body["id"]
+    assert inv1_body["agreement_id"] == agr1_id
+    assert inv1_body["agreement_reference"] == agr1["reference"]
+
+    # Reusing agr1_id is rejected (409)
+    reuse_agr = await async_client.post(
+        f"/investments/{pkg1_id}",
+        headers=inva_hdrs,
+        json={"amount": 200000.0, "agreement_id": agr1_id},
+    )
+    assert reuse_agr.status_code == 409
+
+    # 3. Pattern B (Inline confirmation flow): Investor A invests in pkg2 with accepted_terms + accepted_risk_disclosure
+    inv2_res = await async_client.post(
+        f"/investments/{pkg2_id}",
+        headers=inva_hdrs,
+        json={
+            "amount": 300000.0,
+            "accepted_terms": True,
+            "accepted_risk_disclosure": True,
+            "agreement_version": "2.1",
+            "acknowledged_risks": ["no_guaranteed_returns"],
+        },
+    )
+    assert inv2_res.status_code == 201, inv2_res.text
+    inv2_id = inv2_res.json()["id"]
+    agr2_id = inv2_res.json()["agreement_id"]
+    assert agr2_id is not None
+    assert inv2_res.json()["agreement_reference"].startswith("AGR-")
+
+    # 4. Agreements history page (GET /agreements) shows BOTH agreements for Investor A & links to individual investments
+    hist_a = await async_client.get("/agreements", headers=inva_hdrs)
+    assert hist_a.status_code == 200, hist_a.text
+    assert hist_a.json()["total"] == 2
+    items_by_pkg = {item["package_title"]: item for item in hist_a.json()["items"]}
+    assert items_by_pkg["Kano Rice Cycle 1"]["investment_id"] == inv1_id
+    assert items_by_pkg["Kano Rice Cycle 1"]["is_invested"] is True
+    assert items_by_pkg["Kano Rice Cycle 1"]["amount"] == 200000.0
+    assert items_by_pkg["Kano Maize Cycle 2"]["investment_id"] == inv2_id
+    assert items_by_pkg["Kano Maize Cycle 2"]["agreement_version"] == "2.1"
+
+    # Investor B sees 0 agreements & cannot view Investor A's agreement detail (403)
+    hist_b = await async_client.get("/agreements", headers=invb_hdrs)
+    assert hist_b.status_code == 200
+    assert hist_b.json()["total"] == 0
+    assert (
+        await async_client.get(f"/agreements/{agr1_id}", headers=invb_hdrs)
+    ).status_code == 403
+
+    # 5. Viewing individual agreement detail & by-investment & individual investment detail all cross-link cleanly
+    agr_detail = await async_client.get(f"/agreements/{agr1_id}", headers=inva_hdrs)
+    assert agr_detail.status_code == 200, agr_detail.text
+    assert agr_detail.json()["investment"]["investment_id"] == inv1_id
+    assert agr_detail.json()["investment"]["amount"] == 200000.0
+    assert agr_detail.json()["package"]["title"] == "Kano Rice Cycle 1"
+
+    by_inv_agr = await async_client.get(
+        f"/agreements/by-investment/{inv2_id}", headers=inva_hdrs
+    )
+    assert by_inv_agr.status_code == 200
+    assert by_inv_agr.json()["id"] == agr2_id
+
+    inv_detail = await async_client.get(f"/investments/{inv1_id}", headers=inva_hdrs)
+    assert inv_detail.status_code == 200
+    assert inv_detail.json()["agreement_id"] == agr1_id
+    assert inv_detail.json()["agreement_reference"] == agr1["reference"]
+
+    # Admin can audit all agreements across investors
+    admin_hist = await async_client.get("/agreements", headers=admin_hdrs)
+    assert admin_hist.status_code == 200
+    assert admin_hist.json()["total"] == 2
+
 
 
 

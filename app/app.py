@@ -35,6 +35,7 @@ from app.routers.investor_dashboard_route import (
 from app.routers.investors_investment_route import (
     router as investors_investment_router
 )
+from app.routers.agreement_route import router as agreement_router
 from app.routers.settlement_route import router as settlement_router
 from app.routers.complaint_route import router as complaint_router
 from app.routers.notification_route import router as notification_router
@@ -153,4 +154,5 @@ app.include_router(support_router)
 app.include_router(investor_dashboard_router)
 app.include_router(wallet_router)
 app.include_router(investors_investment_router)
+app.include_router(agreement_router)
 app.include_router(chatbot_router)

@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.models.agreement_model import InvestmentAgreement
 from app.models.cooperative_investment_model import Investment, InvestmentStatus
 from app.models.farmer_model import Farmer
 from app.models.package_model import (
@@ -24,6 +25,7 @@ from app.models.wallet_model import (
 )
 from app.utils.settlement_dates import package_settlement_date
 from app.services.package_service import PackageService
+from app.services.audit_log_service import add_audit_log
 from app.schemas.investors_investment_schema import (
     InvestmentCreateRequest,
     InvestmentResponse,
@@ -227,11 +229,70 @@ class InvestmentService:
         return self._build_investment_progress(investment)
 
     async def process_investment(
-        self, user: User, package_id: uuid.UUID, investment_amount: float
+        self,
+        user: User,
+        package_id: uuid.UUID,
+        investment_amount: float,
+        *,
+        agreement_id: Optional[uuid.UUID] = None,
+        accepted_terms: bool = False,
+        accepted_risk_disclosure: bool = False,
+        agreement_version: str = "1.0",
+        acknowledged_risks: Optional[List[str]] = None,
+        agreement_summary: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
     ) -> InvestmentResponse:
         # --- 0. Role-based check ---
         self._verify_investor_role(user)
         investor_id = user.id
+
+        # --- 0.5. Mandatory Agreement & Risk Disclosure Check ---
+        existing_agreement: Optional[InvestmentAgreement] = None
+        if agreement_id is not None:
+            existing_agreement = (
+                await self.db.execute(
+                    select(InvestmentAgreement).where(
+                        InvestmentAgreement.id == agreement_id
+                    )
+                )
+            ).scalars().first()
+            if not existing_agreement:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Investment agreement record not found. Please accept the agreement before investing.",
+                )
+            if existing_agreement.investor_id != investor_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This agreement does not belong to your account.",
+                )
+            if existing_agreement.package_id != package_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="This agreement was accepted for a different investment package.",
+                )
+            if (
+                not existing_agreement.accepted_terms
+                or not existing_agreement.accepted_risk_disclosure
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Both investment terms and risk disclosures must be accepted before investing.",
+                )
+            if existing_agreement.investment_id is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This agreement has already been used for an investment. Please accept a new agreement.",
+                )
+        elif not (accepted_terms and accepted_risk_disclosure):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "You must accept the investment terms and risk disclosures "
+                    "before confirming your investment."
+                ),
+            )
 
         # --- 1. Sync expired funding windows & Fetch Package ---
         await PackageService.close_expired_packages(self.db, package_id=package_id)
@@ -378,6 +439,51 @@ class InvestmentService:
             link=f"/packages/{package.id}",
         )
 
+        # --- 7.5. Link or Create Investment Agreement Record ---
+        if existing_agreement is not None:
+            existing_agreement.investment_id = new_investment.id
+            existing_agreement.amount = investment_amount
+            agreement_record = existing_agreement
+        else:
+            agreement_record = InvestmentAgreement(
+                reference=f"AGR-{uuid.uuid4().hex[:10].upper()}",
+                investor_id=investor_id,
+                package_id=package.id,
+                investment_id=new_investment.id,
+                amount=investment_amount,
+                agreement_version=(agreement_version or "1.0").strip() or "1.0",
+                accepted_terms=True,
+                accepted_risk_disclosure=True,
+                acknowledged_risks=[
+                    str(item).strip()
+                    for item in (acknowledged_risks or [])
+                    if str(item).strip()
+                ],
+                agreement_summary=(
+                    agreement_summary.strip()
+                    if agreement_summary and agreement_summary.strip()
+                    else None
+                ),
+                ip_address=(ip_address or "")[:64] or None,
+                user_agent=(user_agent or "")[:512] or None,
+                accepted_at=datetime.now(timezone.utc),
+            )
+            self.db.add(agreement_record)
+            await self.db.flush()
+            add_audit_log(
+                self.db,
+                actor=user,
+                action="Investment agreement accepted",
+                description=(
+                    f"Accepted terms & risk disclosures (v{agreement_record.agreement_version}) "
+                    f"and confirmed ₦{investment_amount:,.2f} investment in '{pkg_title}' "
+                    f"({agreement_record.reference})"
+                ),
+                category="Agreement",
+                entity_type="investment_agreement",
+                entity_id=agreement_record.id,
+            )
+
         # --- 8. Commit Database Operations ---
         await self.db.commit()
         await self.db.refresh(new_investment)
@@ -393,6 +499,8 @@ class InvestmentService:
             due_date=due_date,
             status=new_investment.status.value if hasattr(
                 new_investment.status, "value") else str(new_investment.status),
+            agreement_id=agreement_record.id,
+            agreement_reference=agreement_record.reference,
             created_at=new_investment.created_at,
         )
 
@@ -564,6 +672,14 @@ class InvestmentService:
             else str(investment.status)
         )
 
+        linked_agreement = (
+            await self.db.execute(
+                select(InvestmentAgreement).where(
+                    InvestmentAgreement.investment_id == investment.id
+                )
+            )
+        ).scalars().first()
+
         return InvestorInvestmentDetailResponse(
             investment_id=investment.id,
             package_id=investment.package_id,
@@ -594,5 +710,9 @@ class InvestmentService:
             settlement_info=SettlementInformation(
                 expected_settlement_date=due_date,
                 expected_settlement_amount=expected_settlement,
+            ),
+            agreement_id=linked_agreement.id if linked_agreement else None,
+            agreement_reference=(
+                linked_agreement.reference if linked_agreement else None
             ),
         )
