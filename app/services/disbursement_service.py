@@ -1058,6 +1058,24 @@ class DisbursementService:
                 entity_id=created[0].id,
                 include_admins=True,
             )
+            add_audit_log(
+                self.session,
+                actor=cooperative,
+                action="First tranche disbursed",
+                description=(
+                    f"{tranche_name} (₦{tranche_amount:,.2f}) automatically disbursed "
+                    f"for package '{package.title}' ({base_ref})."
+                ),
+                category="Disbursement",
+                entity_type="disbursement",
+                entity_id=created[0].id,
+                metadata_json={
+                    "package_id": str(package.id),
+                    "tranche_number": 1,
+                    "amount": tranche_amount,
+                    "reference": base_ref,
+                },
+            )
 
             await self.session.commit()
             refreshed_package = await self._load_package_for_tranche_ops(package.id)
@@ -1717,6 +1735,25 @@ class DisbursementService:
                 f"for package '{package.title}' (mock)."
             ),
             entity_id=disbursed_rows[0].id,
+        )
+        add_audit_log(
+            self.session,
+            actor=admin,
+            action="Disbursement released",
+            description=(
+                f"{milestone.tranche_name} (₦{total_for_tranche:,.2f}) disbursed "
+                f"for package '{package.title}' ({base_ref})."
+            ),
+            category="Disbursement",
+            entity_type="disbursement",
+            entity_id=disbursed_rows[0].id,
+            metadata_json={
+                "package_id": str(package.id),
+                "milestone_id": str(milestone.id),
+                "tranche_number": milestone.tranche_number,
+                "amount": total_for_tranche,
+                "reference": base_ref,
+            },
         )
 
         payout_summary = {

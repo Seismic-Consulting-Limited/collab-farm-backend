@@ -5,12 +5,14 @@ import uuid
 from datetime import date, datetime, time, timezone
 from typing import List, Optional
 
+from fastapi import HTTPException, status as http_status
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.models.agreement_model import InvestmentAgreement
 from app.models.audit_log_model import AuditLog
-from app.models.complaint_model import Complaint, ComplaintStatus
+from app.models.complaint_model import Complaint, ComplaintAction, ComplaintStatus
 from app.models.cooperative_investment_model import Investment, InvestmentStatus
 from app.models.disbursement_model import (
     Disbursement,
@@ -22,13 +24,19 @@ from app.models.farmer_model import Farmer, FarmerVerificationStatus
 from app.models.package_model import Package, PackageReviewStatus, PackageStatus
 from app.models.settlement_model import Settlement, SettlementStatus
 from app.models.user_model import User, UserRole, VerificationStatus
+from app.models.wallet_model import Transaction, Wallet
 from app.schemas.admin_dashboard_schema import (
     AdminAccountSummary,
     AdminDashboardOverviewResponse,
     AdminFundingPipelineResponse,
     AdminReportResponse,
     AdminWorkQueueResponse,
+    AuditLogCategoryCount,
+    AuditLogDetailResponse,
+    AuditLogGenerateRequest,
+    AuditLogGenerateResponse,
     AuditLogItem,
+    AuditLogSummaryResponse,
     FundingPipelineBar,
     PackageStatusSlice,
     PaginatedAuditLogResponse,
@@ -39,6 +47,7 @@ from app.schemas.admin_dashboard_schema import (
     RiskCaseItem,
     WorkQueueCardItem,
 )
+from app.services.audit_log_service import add_audit_log
 from app.services.package_service import PackageService
 from app.services.settlement_service import SettlementService
 
@@ -530,6 +539,7 @@ class AdminDashboardService:
             category=log.category,
             entity_type=log.entity_type,
             entity_id=log.entity_id,
+            metadata_json=log.metadata_json,
             created_at=log.created_at,
         )
 
@@ -608,7 +618,11 @@ class AdminDashboardService:
         *,
         search: Optional[str] = None,
         category: Optional[str] = None,
+        action: Optional[str] = None,
         actor_email: Optional[str] = None,
+        actor_id: Optional[uuid.UUID] = None,
+        entity_type: Optional[str] = None,
+        entity_id: Optional[uuid.UUID] = None,
         start_date: Optional[datetime] = None,
         end_date: Optional[datetime] = None,
         page: int = 1,
@@ -620,6 +634,7 @@ class AdminDashboardService:
             query = query.where(
                 or_(
                     AuditLog.actor_email.ilike(term),
+                    AuditLog.actor_name.ilike(term),
                     AuditLog.action.ilike(term),
                     AuditLog.description.ilike(term),
                     AuditLog.category.ilike(term),
@@ -627,8 +642,16 @@ class AdminDashboardService:
             )
         if category and category.strip():
             query = query.where(AuditLog.category.ilike(f"%{category.strip()}%"))
+        if action and action.strip():
+            query = query.where(AuditLog.action.ilike(f"%{action.strip()}%"))
         if actor_email and actor_email.strip():
             query = query.where(AuditLog.actor_email.ilike(f"%{actor_email.strip()}%"))
+        if actor_id is not None:
+            query = query.where(AuditLog.actor_id == actor_id)
+        if entity_type and entity_type.strip():
+            query = query.where(AuditLog.entity_type.ilike(f"%{entity_type.strip()}%"))
+        if entity_id is not None:
+            query = query.where(AuditLog.entity_id == entity_id)
         if start_date:
             query = query.where(AuditLog.created_at >= start_date)
         if end_date:
@@ -653,6 +676,797 @@ class AdminDashboardService:
             page_size=page_size,
             total_pages=math.ceil(total / page_size) if total else 0,
         )
+
+    async def get_audit_log_summary(self) -> AuditLogSummaryResponse:
+        total_logs = int(
+            (await self.db.execute(select(func.count(AuditLog.id)))).scalar_one()
+        )
+        cat_rows = (
+            await self.db.execute(
+                select(AuditLog.category, func.count(AuditLog.id))
+                .group_by(AuditLog.category)
+                .order_by(func.count(AuditLog.id).desc())
+            )
+        ).all()
+        latest_at = (
+            await self.db.execute(select(func.max(AuditLog.created_at)))
+        ).scalar_one()
+        return AuditLogSummaryResponse(
+            total_logs=total_logs,
+            categories=[
+                AuditLogCategoryCount(category=cat, count=int(cnt))
+                for cat, cnt in cat_rows
+            ],
+            latest_log_at=latest_at,
+        )
+
+    async def _hydrate_related_entity(
+        self, entity_type: Optional[str], entity_id: Optional[uuid.UUID]
+    ) -> Optional[dict]:
+        if not entity_type or not entity_id:
+            return None
+        etype = entity_type.strip().lower()
+        if etype == "user":
+            u = (
+                await self.db.execute(select(User).where(User.id == entity_id))
+            ).unique().scalars().first()
+            if not u:
+                return None
+            return {
+                "type": "user",
+                "id": str(u.id),
+                "email": u.email,
+                "full_name": u.full_name,
+                "role": getattr(u.role, "value", str(u.role)),
+                "verification_status": getattr(
+                    u.verification_status, "value", str(u.verification_status)
+                ),
+                "is_verified": bool(u.is_verified),
+            }
+        if etype == "farmer":
+            f = (
+                await self.db.execute(select(Farmer).where(Farmer.id == entity_id))
+            ).scalars().first()
+            if not f:
+                return None
+            return {
+                "type": "farmer",
+                "id": str(f.id),
+                "farmer_code": f.farmer_code,
+                "full_name": f.full_name,
+                "email": f.email,
+                "farming_category": str(
+                    getattr(f.farming_category, "value", f.farming_category)
+                ),
+                "verification_status": str(
+                    getattr(f.verification_status, "value", f.verification_status)
+                ),
+            }
+        if etype == "package":
+            p = (
+                await self.db.execute(select(Package).where(Package.id == entity_id))
+            ).scalars().first()
+            if not p:
+                return None
+            return {
+                "type": "package",
+                "id": str(p.id),
+                "package_code": p.package_code,
+                "title": p.title,
+                "category": str(getattr(p.category, "value", p.category)),
+                "fund_amount": float(p.fund_amount or 0.0),
+                "expected_roi": float(p.expected_roi or 0.0),
+                "status": str(getattr(p.status, "value", p.status)),
+                "review_status": str(
+                    getattr(p.review_status, "value", p.review_status)
+                ),
+            }
+        if etype == "investment":
+            inv = (
+                await self.db.execute(
+                    select(Investment)
+                    .options(
+                        selectinload(Investment.package),
+                        selectinload(Investment.investor),
+                    )
+                    .where(Investment.id == entity_id)
+                )
+            ).unique().scalars().first()
+            if not inv:
+                return None
+            return {
+                "type": "investment",
+                "id": str(inv.id),
+                "transaction_reference": inv.transaction_reference,
+                "amount": float(inv.amount or 0.0),
+                "status": str(getattr(inv.status, "value", inv.status)),
+                "package_id": str(inv.package_id),
+                "package_title": inv.package.title if inv.package else None,
+                "investor_email": inv.investor.email if inv.investor else None,
+            }
+        if etype == "investment_agreement":
+            agr = (
+                await self.db.execute(
+                    select(InvestmentAgreement)
+                    .options(selectinload(InvestmentAgreement.package))
+                    .where(InvestmentAgreement.id == entity_id)
+                )
+            ).scalars().first()
+            if not agr:
+                return None
+            return {
+                "type": "investment_agreement",
+                "id": str(agr.id),
+                "reference": agr.reference,
+                "agreement_version": agr.agreement_version,
+                "amount": float(agr.amount) if agr.amount is not None else None,
+                "package_id": str(agr.package_id),
+                "package_title": agr.package.title if agr.package else None,
+                "investment_id": str(agr.investment_id) if agr.investment_id else None,
+                "accepted_at": agr.accepted_at.isoformat() if agr.accepted_at else None,
+            }
+        if etype == "milestone":
+            ms = (
+                await self.db.execute(
+                    select(DisbursementMilestone)
+                    .options(selectinload(DisbursementMilestone.package))
+                    .where(DisbursementMilestone.id == entity_id)
+                )
+            ).scalars().first()
+            if not ms:
+                return None
+            return {
+                "type": "milestone",
+                "id": str(ms.id),
+                "title": ms.title,
+                "tranche_number": ms.tranche_number,
+                "tranche_name": ms.tranche_name,
+                "tranche_amount": float(ms.tranche_amount or 0.0),
+                "status": str(getattr(ms.status, "value", ms.status)),
+                "package_id": str(ms.package_id),
+                "package_title": ms.package.title if ms.package else None,
+                "disbursed_at": ms.disbursed_at.isoformat() if ms.disbursed_at else None,
+            }
+        if etype == "disbursement":
+            d = (
+                await self.db.execute(
+                    select(Disbursement)
+                    .options(
+                        selectinload(Disbursement.package),
+                        selectinload(Disbursement.farmer),
+                    )
+                    .where(Disbursement.id == entity_id)
+                )
+            ).scalars().first()
+            if not d:
+                return None
+            return {
+                "type": "disbursement",
+                "id": str(d.id),
+                "transaction_reference": d.transaction_reference,
+                "tranche_number": d.tranche_number,
+                "tranche_name": d.tranche_name,
+                "amount": float(d.amount or 0.0),
+                "status": str(getattr(d.status, "value", d.status)),
+                "package_id": str(d.package_id),
+                "package_title": d.package.title if d.package else None,
+                "farmer_name": d.farmer.full_name if d.farmer else None,
+            }
+        if etype == "settlement":
+            s = (
+                await self.db.execute(
+                    select(Settlement)
+                    .options(
+                        selectinload(Settlement.package),
+                        selectinload(Settlement.farmer),
+                    )
+                    .where(Settlement.id == entity_id)
+                )
+            ).scalars().first()
+            if not s:
+                return None
+            return {
+                "type": "settlement",
+                "id": str(s.id),
+                "reference": s.reference,
+                "amount_settled": float(s.amount_settled or 0.0),
+                "amount_due": float(SettlementService._amount_due(s)) if s.package else float(s.amount_settled or 0.0),
+                "status": str(getattr(s.status, "value", s.status)),
+                "package_id": str(s.package_id),
+                "package_title": s.package.title if s.package else None,
+                "farmer_name": s.farmer.full_name if s.farmer else None,
+                "investors_paid": s.investors_paid_at is not None,
+            }
+        if etype == "transaction":
+            tx = (
+                await self.db.execute(
+                    select(Transaction).where(Transaction.id == entity_id)
+                )
+            ).scalars().first()
+            if not tx:
+                return None
+            return {
+                "type": "transaction",
+                "id": str(tx.id),
+                "reference": tx.reference,
+                "amount": float(tx.amount or 0.0),
+                "transaction_type": str(getattr(tx.type, "value", tx.type)),
+                "status": str(getattr(tx.status, "value", tx.status)),
+                "description": tx.description,
+            }
+        if etype == "complaint":
+            c = (
+                await self.db.execute(
+                    select(Complaint).where(Complaint.id == entity_id)
+                )
+            ).scalars().first()
+            if not c:
+                return None
+            return {
+                "type": "complaint",
+                "id": str(c.id),
+                "reference": c.reference,
+                "subject": c.subject,
+                "category": str(getattr(c.category, "value", c.category)),
+                "status": str(getattr(c.status, "value", c.status)),
+            }
+        return None
+
+    async def get_audit_log_detail(
+        self, log_id: uuid.UUID
+    ) -> AuditLogDetailResponse:
+        log = (
+            await self.db.execute(
+                select(AuditLog)
+                .options(selectinload(AuditLog.actor))
+                .where(AuditLog.id == log_id)
+            )
+        ).unique().scalars().first()
+        if not log:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail="Audit log entry not found.",
+            )
+        actor_role = None
+        if log.actor is not None:
+            actor_role = getattr(log.actor.role, "value", str(log.actor.role))
+        related = await self._hydrate_related_entity(log.entity_type, log.entity_id)
+        base = self._serialize_audit_log(log)
+        return AuditLogDetailResponse(
+            **base.model_dump(),
+            actor_role=actor_role,
+            related_entity=related,
+        )
+
+    async def generate_audit_logs(
+        self,
+        *,
+        admin: User,
+        payload: Optional[AuditLogGenerateRequest] = None,
+    ) -> AuditLogGenerateResponse:
+        """
+        Scan all platform activity tables and idempotently generate persistent
+        AuditLog entries for every historical or unlogged event across the system.
+        """
+        req = payload or AuditLogGenerateRequest()
+        allowed_cats = (
+            {c.strip().lower() for c in req.categories if c and c.strip()}
+            if req.categories
+            else None
+        )
+
+        def _want(cat: str) -> bool:
+            return allowed_cats is None or cat.lower() in allowed_cats
+
+        def _in_range(dt: Optional[datetime]) -> bool:
+            if dt is None:
+                return True
+            dt_utc = self._as_utc(dt)
+            if req.start_date and dt_utc < self._as_utc(req.start_date):
+                return False
+            if req.end_date and dt_utc > self._as_utc(req.end_date):
+                return False
+            return True
+
+        # Load existing source_keys & (entity_type, entity_id, action) to stay strictly idempotent
+        existing_rows = (
+            await self.db.execute(
+                select(
+                    AuditLog.entity_type,
+                    AuditLog.entity_id,
+                    AuditLog.action,
+                    AuditLog.metadata_json,
+                )
+            )
+        ).all()
+        existing_source_keys: set[str] = set()
+        existing_tuples: set[tuple] = set()
+        for etype, eid, act, meta in existing_rows:
+            if isinstance(meta, dict) and meta.get("source_key"):
+                existing_source_keys.add(str(meta["source_key"]))
+            if etype and eid and act:
+                existing_tuples.add((etype, str(eid), act.lower()))
+
+        generated_count = 0
+        skipped_count = 0
+        breakdown: dict[str, int] = {}
+
+        def _queue(
+            *,
+            source_key: str,
+            actor: Optional[User],
+            action: str,
+            description: str,
+            category: str,
+            entity_type: str,
+            entity_id: uuid.UUID,
+            created_at: Optional[datetime],
+            metadata: dict,
+            actor_email_fallback: str = "system@collabfarm.com",
+        ) -> None:
+            nonlocal generated_count, skipped_count
+            if not _in_range(created_at):
+                return
+            tup = (entity_type, str(entity_id), action.lower())
+            if source_key in existing_source_keys or tup in existing_tuples:
+                skipped_count += 1
+                return
+            meta_payload = {"source_key": source_key, "generated": True, **metadata}
+            add_audit_log(
+                self.db,
+                actor=actor,
+                action=action,
+                description=description,
+                category=category,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                metadata_json=meta_payload,
+                actor_email_fallback=actor_email_fallback,
+                created_at=created_at,
+            )
+            existing_source_keys.add(source_key)
+            existing_tuples.add(tup)
+            generated_count += 1
+            breakdown[category] = breakdown.get(category, 0) + 1
+
+        # 1. Users (registrations & KYC approvals/rejections)
+        if _want("User") or _want("User verification"):
+            users = (await self.db.execute(select(User))).unique().scalars().all()
+            for u in users:
+                role_str = getattr(u.role, "value", str(u.role))
+                if _want("User"):
+                    _queue(
+                        source_key=f"user:registered:{u.id}",
+                        actor=u,
+                        action="User registered",
+                        description=f"{u.full_name} ({role_str}) registered an account.",
+                        category="User",
+                        entity_type="user",
+                        entity_id=u.id,
+                        created_at=u.created_at,
+                        metadata={"role": role_str, "email": u.email, "is_verified": bool(u.is_verified)},
+                    )
+                if _want("User verification") and u.verification_status in {
+                    VerificationStatus.APPROVED,
+                    VerificationStatus.REJECTED,
+                }:
+                    vstat = u.verification_status.value
+                    _queue(
+                        source_key=f"user:verification:{u.id}:{vstat}",
+                        actor=admin,
+                        action=f"Verification {vstat}",
+                        description=f"{u.full_name} ({role_str}) KYC verification status: {vstat.title()}.",
+                        category="User verification",
+                        entity_type="user",
+                        entity_id=u.id,
+                        created_at=u.updated_at or u.created_at,
+                        metadata={"role": role_str, "verification_status": vstat},
+                    )
+
+        # 2. Farmers
+        if _want("Farmer"):
+            farmers = (
+                await self.db.execute(
+                    select(Farmer).options(selectinload(Farmer.cooperative))
+                )
+            ).unique().scalars().all()
+            for f in farmers:
+                cat_val = str(getattr(f.farming_category, "value", f.farming_category) or "General")
+                _queue(
+                    source_key=f"farmer:added:{f.id}",
+                    actor=f.cooperative,
+                    action="Farmer added",
+                    description=f"{f.full_name} ({f.farmer_code}) added. Category: {cat_val.replace('_', ' ').title()}.",
+                    category="Farmer",
+                    entity_type="farmer",
+                    entity_id=f.id,
+                    created_at=f.created_at,
+                    metadata={"farmer_code": f.farmer_code, "farming_category": cat_val},
+                )
+                if f.verification_status in {
+                    FarmerVerificationStatus.APPROVED,
+                    FarmerVerificationStatus.REJECTED,
+                }:
+                    fstat = f.verification_status.value
+                    _queue(
+                        source_key=f"farmer:verification:{f.id}:{fstat}",
+                        actor=admin,
+                        action=f"Farmer verification {fstat}",
+                        description=f"Farmer {f.full_name} ({f.farmer_code}) verification {fstat}.",
+                        category="Farmer",
+                        entity_type="farmer",
+                        entity_id=f.id,
+                        created_at=f.updated_at or f.created_at,
+                        metadata={"farmer_code": f.farmer_code, "verification_status": fstat},
+                    )
+
+        # 3. Packages
+        if _want("Package"):
+            packages = (
+                await self.db.execute(
+                    select(Package).options(selectinload(Package.cooperative))
+                )
+            ).unique().scalars().all()
+            for p in packages:
+                _queue(
+                    source_key=f"package:created:{p.id}",
+                    actor=p.cooperative,
+                    action="Package created",
+                    description=f"Package '{p.title}' ({p.package_code}) created for ₦{float(p.fund_amount or 0):,.2f}.",
+                    category="Package",
+                    entity_type="package",
+                    entity_id=p.id,
+                    created_at=p.created_at,
+                    metadata={
+                        "package_code": p.package_code,
+                        "fund_amount": float(p.fund_amount or 0.0),
+                        "category": str(getattr(p.category, "value", p.category)),
+                    },
+                )
+                if p.review_status in {
+                    PackageReviewStatus.APPROVED,
+                    PackageReviewStatus.REJECTED,
+                }:
+                    rstat = p.review_status.value.lower()
+                    _queue(
+                        source_key=f"package:reviewed:{p.id}:{rstat}",
+                        actor=admin,
+                        action=f"Package {rstat}",
+                        description=f"Package '{p.title}' ({p.package_code}) was {rstat}.",
+                        category="Package",
+                        entity_type="package",
+                        entity_id=p.id,
+                        created_at=p.updated_at or p.created_at,
+                        metadata={"package_code": p.package_code, "review_status": rstat},
+                    )
+
+        # 4. Investment Agreements
+        if _want("Agreement"):
+            agreements = (
+                await self.db.execute(
+                    select(InvestmentAgreement).options(
+                        selectinload(InvestmentAgreement.investor),
+                        selectinload(InvestmentAgreement.package),
+                    )
+                )
+            ).unique().scalars().all()
+            for agr in agreements:
+                pkg_title = agr.package.title if agr.package else "Package"
+                _queue(
+                    source_key=f"agreement:accepted:{agr.id}",
+                    actor=agr.investor,
+                    action="Investment agreement accepted",
+                    description=(
+                        f"Accepted terms & risk disclosures (v{agr.agreement_version}) "
+                        f"for '{pkg_title}' ({agr.reference})."
+                    ),
+                    category="Agreement",
+                    entity_type="investment_agreement",
+                    entity_id=agr.id,
+                    created_at=agr.accepted_at or agr.created_at,
+                    metadata={
+                        "reference": agr.reference,
+                        "agreement_version": agr.agreement_version,
+                        "package_id": str(agr.package_id),
+                        "investment_id": str(agr.investment_id) if agr.investment_id else None,
+                        "amount": float(agr.amount) if agr.amount is not None else None,
+                    },
+                )
+
+        # 5. Investments
+        if _want("Investment"):
+            investments = (
+                await self.db.execute(
+                    select(Investment).options(
+                        selectinload(Investment.investor),
+                        selectinload(Investment.package),
+                    )
+                )
+            ).unique().scalars().all()
+            for inv in investments:
+                pkg_title = inv.package.title if inv.package else "Package"
+                _queue(
+                    source_key=f"investment:created:{inv.id}",
+                    actor=inv.investor,
+                    action="Investment created",
+                    description=(
+                        f"Invested ₦{float(inv.amount or 0):,.2f} in '{pkg_title}' "
+                        f"({inv.transaction_reference or str(inv.id)[:8]})."
+                    ),
+                    category="Investment",
+                    entity_type="investment",
+                    entity_id=inv.id,
+                    created_at=inv.created_at,
+                    metadata={
+                        "amount": float(inv.amount or 0.0),
+                        "package_id": str(inv.package_id),
+                        "package_title": pkg_title,
+                        "transaction_reference": inv.transaction_reference,
+                        "status": str(getattr(inv.status, "value", inv.status)),
+                    },
+                )
+
+        # 6. Wallet Transactions
+        if _want("Wallet"):
+            tx_rows = (
+                await self.db.execute(
+                    select(Transaction, Wallet, User)
+                    .join(Wallet, Wallet.id == Transaction.wallet_id)
+                    .join(User, User.id == Wallet.user_id)
+                )
+            ).unique().all()
+            for tx, _wallet, owner in tx_rows:
+                tx_type = str(getattr(tx.type, "value", tx.type))
+                tx_status = str(getattr(tx.status, "value", tx.status))
+                _queue(
+                    source_key=f"wallet:tx:{tx.id}",
+                    actor=owner,
+                    action=f"Wallet {tx_type.lower()}",
+                    description=(
+                        f"{tx_type} of ₦{float(tx.amount or 0):,.2f} ({tx_status}) — "
+                        f"{tx.description or tx.reference}."
+                    ),
+                    category="Wallet",
+                    entity_type="transaction",
+                    entity_id=tx.id,
+                    created_at=tx.created_at,
+                    metadata={
+                        "reference": tx.reference,
+                        "amount": float(tx.amount or 0.0),
+                        "transaction_type": tx_type,
+                        "status": tx_status,
+                    },
+                )
+
+        # 7. Disbursement Milestones
+        if _want("Milestone"):
+            milestones = (
+                await self.db.execute(
+                    select(DisbursementMilestone).options(
+                        selectinload(DisbursementMilestone.package),
+                        selectinload(DisbursementMilestone.submitted_by),
+                        selectinload(DisbursementMilestone.reviewed_by),
+                    )
+                )
+            ).unique().scalars().all()
+            for ms in milestones:
+                pkg_title = ms.package.title if ms.package else "Package"
+                _queue(
+                    source_key=f"milestone:submitted:{ms.id}",
+                    actor=ms.submitted_by,
+                    action="Milestone submitted",
+                    description=(
+                        f"{ms.tranche_name} (₦{float(ms.tranche_amount or 0):,.2f}) "
+                        f"milestone '{ms.title}' submitted for '{pkg_title}'."
+                    ),
+                    category="Milestone",
+                    entity_type="milestone",
+                    entity_id=ms.id,
+                    created_at=ms.created_at,
+                    metadata={
+                        "package_id": str(ms.package_id),
+                        "tranche_number": ms.tranche_number,
+                        "tranche_amount": float(ms.tranche_amount or 0.0),
+                    },
+                )
+                if ms.status in {MilestoneStatus.APPROVED, MilestoneStatus.REJECTED}:
+                    mstat = ms.status.value.lower()
+                    _queue(
+                        source_key=f"milestone:reviewed:{ms.id}:{mstat}",
+                        actor=ms.reviewed_by or admin,
+                        action=f"Milestone {mstat}",
+                        description=f"{ms.tranche_name} on '{pkg_title}' milestone was {mstat}.",
+                        category="Milestone",
+                        entity_type="milestone",
+                        entity_id=ms.id,
+                        created_at=ms.reviewed_at or ms.updated_at or ms.created_at,
+                        metadata={
+                            "package_id": str(ms.package_id),
+                            "tranche_number": ms.tranche_number,
+                            "status": mstat,
+                        },
+                    )
+
+        # 8. Tranche Disbursements
+        if _want("Disbursement"):
+            disbs = (
+                await self.db.execute(
+                    select(Disbursement)
+                    .options(
+                        selectinload(Disbursement.package),
+                        selectinload(Disbursement.farmer),
+                        selectinload(Disbursement.recorded_by),
+                    )
+                    .where(Disbursement.tranche_number.is_not(None))
+                )
+            ).unique().scalars().all()
+            for d in disbs:
+                pkg_title = d.package.title if d.package else "Package"
+                farmer_name = d.farmer.full_name if d.farmer else "Farmer"
+                dstat = str(getattr(d.status, "value", d.status))
+                _queue(
+                    source_key=f"disbursement:{d.id}:{dstat.lower()}",
+                    actor=d.recorded_by or admin,
+                    action=f"Disbursement {dstat.lower()}",
+                    description=(
+                        f"{d.tranche_name or f'Tranche {d.tranche_number}'} of "
+                        f"₦{float(d.amount or 0):,.2f} to {farmer_name} for '{pkg_title}' ({d.transaction_reference})."
+                    ),
+                    category="Disbursement",
+                    entity_type="disbursement",
+                    entity_id=d.id,
+                    created_at=d.disbursement_date or d.created_at,
+                    metadata={
+                        "package_id": str(d.package_id),
+                        "farmer_id": str(d.farmer_id),
+                        "tranche_number": d.tranche_number,
+                        "amount": float(d.amount or 0.0),
+                        "reference": d.transaction_reference,
+                        "status": dstat,
+                    },
+                )
+
+        # 9. Settlements
+        if _want("Settlement"):
+            stls = (
+                await self.db.execute(
+                    select(Settlement).options(
+                        selectinload(Settlement.package),
+                        selectinload(Settlement.farmer),
+                        selectinload(Settlement.returned_by),
+                        selectinload(Settlement.receipt_verified_by),
+                        selectinload(Settlement.investors_paid_by),
+                    )
+                )
+            ).unique().scalars().all()
+            for s in stls:
+                pkg_title = s.package.title if s.package else "Package"
+                amt_due = float(SettlementService._amount_due(s)) if s.package else float(s.amount_settled or 0.0)
+                if s.return_reported_at is not None:
+                    _queue(
+                        source_key=f"settlement:returned:{s.id}",
+                        actor=s.returned_by,
+                        action="Settlement return reported",
+                        description=f"Cooperative reported ₦{amt_due:,.2f} return ({s.reference}) for '{pkg_title}'.",
+                        category="Settlement",
+                        entity_type="settlement",
+                        entity_id=s.id,
+                        created_at=s.return_reported_at,
+                        metadata={"reference": s.reference, "amount_due": amt_due, "package_id": str(s.package_id)},
+                    )
+                if s.status == SettlementStatus.SETTLED and s.receipt_verified_by_id is not None:
+                    _queue(
+                        source_key=f"settlement:verified:{s.id}",
+                        actor=s.receipt_verified_by or admin,
+                        action="Settlement receipt verified",
+                        description=f"Verified receipt of ₦{amt_due:,.2f} ({s.reference}) for '{pkg_title}'.",
+                        category="Settlement",
+                        entity_type="settlement",
+                        entity_id=s.id,
+                        created_at=s.date_settled or s.updated_at or s.created_at,
+                        metadata={"reference": s.reference, "amount_due": amt_due, "package_id": str(s.package_id)},
+                    )
+                if s.investors_paid_at is not None:
+                    _queue(
+                        source_key=f"settlement:paid_investors:{s.id}",
+                        actor=s.investors_paid_by or admin,
+                        action="Settlement paid to investors",
+                        description=f"Paid ₦{amt_due:,.2f} ({s.reference}) back to investor wallet(s) for '{pkg_title}'.",
+                        category="Settlement",
+                        entity_type="settlement",
+                        entity_id=s.id,
+                        created_at=s.investors_paid_at,
+                        metadata={"reference": s.reference, "amount_due": amt_due, "package_id": str(s.package_id)},
+                    )
+
+        # 10. Complaints & Complaint Actions
+        if _want("Complaint"):
+            complaints = (
+                await self.db.execute(
+                    select(Complaint).options(
+                        selectinload(Complaint.submitted_by),
+                        selectinload(Complaint.actions).selectinload(ComplaintAction.actor),
+                    )
+                )
+            ).unique().scalars().all()
+            for cmp_item in complaints:
+                _queue(
+                    source_key=f"complaint:created:{cmp_item.id}",
+                    actor=cmp_item.submitted_by,
+                    action="Complaint submitted",
+                    description=f"Complaint {cmp_item.reference}: {cmp_item.subject}",
+                    category="Complaint",
+                    entity_type="complaint",
+                    entity_id=cmp_item.id,
+                    created_at=cmp_item.created_at,
+                    metadata={
+                        "reference": cmp_item.reference,
+                        "status": str(getattr(cmp_item.status, "value", cmp_item.status)),
+                    },
+                )
+                for act in cmp_item.actions or []:
+                    act_desc = getattr(act, "description", None) or act.action
+                    _queue(
+                        source_key=f"complaint:action:{act.id}",
+                        actor=act.actor or admin,
+                        action=f"Complaint {act.action.replace('_', ' ')}",
+                        description=f"Complaint {cmp_item.reference}: {act_desc}",
+                        category="Complaint",
+                        entity_type="complaint",
+                        entity_id=cmp_item.id,
+                        created_at=act.created_at,
+                        metadata={"reference": cmp_item.reference, "complaint_action": act.action},
+                    )
+
+        await self.db.commit()
+        total_audit_logs = int(
+            (await self.db.execute(select(func.count(AuditLog.id)))).scalar_one()
+        )
+        return AuditLogGenerateResponse(
+            status="success",
+            message=(
+                f"Generated {generated_count} new audit log(s) across system activity "
+                f"({skipped_count} already recorded)."
+            ),
+            generated_count=generated_count,
+            skipped_existing_count=skipped_count,
+            total_audit_logs=total_audit_logs,
+            breakdown_by_category=breakdown,
+            generated_at=datetime.now(timezone.utc),
+        )
+
+    @staticmethod
+    def audit_logs_to_csv(items: List[AuditLogItem]) -> str:
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "id",
+                "created_at",
+                "category",
+                "action",
+                "actor_email",
+                "actor_name",
+                "entity_type",
+                "entity_id",
+                "description",
+            ]
+        )
+        for item in items:
+            writer.writerow(
+                [
+                    str(item.id),
+                    item.created_at.isoformat() if item.created_at else "",
+                    item.category,
+                    item.action,
+                    item.actor_email,
+                    item.actor_name or "",
+                    item.entity_type or "",
+                    str(item.entity_id) if item.entity_id else "",
+                    item.description,
+                ]
+            )
+        return buf.getvalue()
 
     async def get_overview(self, admin: User) -> AdminDashboardOverviewResponse:
         metrics = await self.get_metrics()

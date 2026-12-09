@@ -195,6 +195,19 @@ class PackageService:
                 entity_id=package.id,
                 link=f"/packages/{package.id}",
             )
+        add_audit_log(
+            self.db,
+            actor=user,
+            action="Package created",
+            description=f"Package '{package.title}' ({package.package_code}) created for ₦{float(package.fund_amount or 0):,.2f}.",
+            category="Package",
+            entity_type="package",
+            entity_id=package.id,
+            metadata_json={
+                "package_code": package.package_code,
+                "fund_amount": float(package.fund_amount or 0.0),
+            },
+        )
 
         await self.db.commit()
         await self.db.refresh(package)

@@ -1151,6 +1151,16 @@ class SettlementService:
                 entity_id=settlement.id,
                 link=f"/settlements/{settlement.id}",
             )
+        add_audit_log(
+            self.session,
+            actor=actor,
+            action="Settlement return reported",
+            description=f"Cooperative reported return ({settlement.reference}) for package '{settlement.package.title}'.",
+            category="Settlement",
+            entity_type="settlement",
+            entity_id=settlement.id,
+            metadata_json={"reference": settlement.reference, "package_id": str(settlement.package_id)},
+        )
 
         await self.session.commit()
         await self.session.refresh(settlement)

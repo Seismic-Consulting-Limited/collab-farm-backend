@@ -92,9 +92,54 @@ class AuditLogItem(BaseModel):
     category: str
     entity_type: Optional[str] = None
     entity_id: Optional[uuid.UUID] = None
+    metadata_json: Optional[dict] = None
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class AuditLogDetailResponse(AuditLogItem):
+    actor_role: Optional[str] = None
+    related_entity: Optional[dict] = None
+
+
+class AuditLogGenerateRequest(BaseModel):
+    start_date: Optional[datetime] = Field(
+        default=None,
+        description="Optional lower bound timestamp to generate logs from",
+    )
+    end_date: Optional[datetime] = Field(
+        default=None,
+        description="Optional upper bound timestamp to generate logs up to",
+    )
+    categories: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Optional subset of categories to scan: User, Farmer, Package, Agreement, "
+            "Investment, Wallet, Milestone, Disbursement, Settlement, Complaint"
+        ),
+    )
+
+
+class AuditLogGenerateResponse(BaseModel):
+    status: str
+    message: str
+    generated_count: int
+    skipped_existing_count: int
+    total_audit_logs: int
+    breakdown_by_category: dict[str, int] = Field(default_factory=dict)
+    generated_at: datetime
+
+
+class AuditLogCategoryCount(BaseModel):
+    category: str
+    count: int
+
+
+class AuditLogSummaryResponse(BaseModel):
+    total_logs: int
+    categories: List[AuditLogCategoryCount] = Field(default_factory=list)
+    latest_log_at: Optional[datetime] = None
 
 
 class PaginatedAuditLogResponse(BaseModel):

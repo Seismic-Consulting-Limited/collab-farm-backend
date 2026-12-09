@@ -19,6 +19,7 @@ from app.models.wallet_model import (
 from app.models.cooperative_investment_model import Investment
 from app.models.disbursement_model import Disbursement, DisbursementStatus
 from app.services.notification_service import add_notification
+from app.services.audit_log_service import add_audit_log
 from app.schemas.wallet_schema import (
     FundWalletSchema,
     ResolveAccountRequestSchema,
@@ -190,6 +191,16 @@ class WalletService:
                 entity_type="transaction",
                 entity_id=tx.id,
                 link="/wallet/transactions",
+            )
+            add_audit_log(
+                self.session,
+                actor=user,
+                action="Wallet deposit",
+                description=f"Wallet credited with ₦{Decimal(str(tx.amount)):,.2f} ({tx.reference}).",
+                category="Wallet",
+                entity_type="transaction",
+                entity_id=tx.id,
+                metadata_json={"reference": tx.reference, "amount": float(tx.amount)},
             )
 
             await self.session.commit()
@@ -429,6 +440,16 @@ class WalletService:
             entity_type="transaction",
             entity_id=transaction.id,
             link="/wallet/transactions",
+        )
+        add_audit_log(
+            self.session,
+            actor=user,
+            action="Wallet withdrawal",
+            description=f"Withdrew ₦{withdrawal_amount:,.2f} to {payload.account_number} ({transaction.reference}).",
+            category="Wallet",
+            entity_type="transaction",
+            entity_id=transaction.id,
+            metadata_json={"reference": transaction.reference, "amount": float(withdrawal_amount)},
         )
         await self.session.commit()
 

@@ -22,6 +22,7 @@ from app.schemas.complaint_schema import (
 )
 from app.utils.cloudinary import upload_kyc_document
 from app.services.notification_service import add_notification
+from app.services.audit_log_service import add_audit_log
 
 
 MAX_EVIDENCE_SIZE = 5 * 1024 * 1024
@@ -188,6 +189,16 @@ class ComplaintService:
                 entity_id=complaint.id,
                 link=f"/complaints/{complaint.id}",
             )
+        add_audit_log(
+            self.session,
+            actor=user,
+            action="Complaint submitted",
+            description=f"Complaint {complaint.reference}: {subject.strip()}",
+            category="Complaint",
+            entity_type="complaint",
+            entity_id=complaint.id,
+            metadata_json={"reference": complaint.reference, "status": complaint.status.value},
+        )
         await self.session.commit()
         await self.session.refresh(complaint)
         complaint.package = package
@@ -489,6 +500,16 @@ class ComplaintService:
             entity_type="complaint",
             entity_id=complaint.id,
             link=f"/complaints/{complaint.id}",
+        )
+        add_audit_log(
+            self.session,
+            actor=actor,
+            action="Complaint status updated",
+            description=f"Complaint {complaint.reference} moved from {old_status.value} to {new_status.value}.",
+            category="Complaint",
+            entity_type="complaint",
+            entity_id=complaint.id,
+            metadata_json={"reference": complaint.reference, "old_status": old_status.value, "new_status": new_status.value},
         )
         await self.session.commit()
         return {"status": complaint.status, "outcome": complaint.outcome}

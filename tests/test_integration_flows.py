@@ -3012,6 +3012,177 @@ async def test_investment_agreement_enforcement_and_history_flow(
     assert admin_hist.json()["total"] == 2
 
 
+@pytest.mark.asyncio
+async def test_admin_audit_log_generation_listing_and_detail_flow(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    from app.models.complaint_model import Complaint, ComplaintCategory, ComplaintStatus
+    from app.models.wallet_model import Wallet
+
+    await create_user_in_db(
+        db_session, email="admin.aud@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop = await create_user_in_db(
+        db_session,
+        email="coop.aud@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop.id,
+        cooperative_name="Audit Test Coop",
+        account_number="0123456789",
+        bank_name="Access Bank",
+        account_name="Audit Test Coop Account",
+    )
+    investor = await create_user_in_db(
+        db_session,
+        email="inv.aud@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    farmer = await create_farmer_in_db(
+        db_session, cooperative_id=coop.id, full_name="Halima Musa", nin="88888888881"
+    )
+
+    admin_hdrs = await login_headers(async_client, "admin.aud@collabfarm.com")
+    coop_hdrs = await login_headers(async_client, "coop.aud@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.aud@collabfarm.com")
+
+    # Seed activity across the platform: package, approval, investment + agreement, Tranche 1 disbursement, complaint
+    pkg_res = await async_client.post(
+        "/packages/",
+        headers=coop_hdrs,
+        json=build_package_payload(
+            farmer.id,
+            title="Audit Trail Soy Package",
+            fund_amount=200000.0,
+            minimum_funding_target=100000.0,
+            maximum_investment=200000.0,
+            minimum_investment=100000.0,
+            farmers=[{"farmer_id": str(farmer.id), "allocated_amount": 200000.0}],
+        ),
+    )
+    assert pkg_res.status_code == 201, pkg_res.text
+    pkg_id = pkg_res.json()["id"]
+    await async_client.patch(
+        f"/admin/packages/{pkg_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+    db_session.add(
+        Wallet(
+            user_id=investor.id,
+            available_balance=200000.0,
+            locked_funds=0.0,
+            actively_distributed=0.0,
+        )
+    )
+    db_session.add(
+        Complaint(
+            reference="CMP-AUD-001",
+            submitted_by_id=investor.id,
+            package_id=uuid.UUID(pkg_id),
+            category=ComplaintCategory.OTHER,
+            subject="Audit sample complaint",
+            description="Testing audit log generation from complaints.",
+            status=ComplaintStatus.OPEN,
+            acknowledgment_accepted=True,
+        )
+    )
+    await db_session.commit()
+
+    inv_res = await async_client.post(
+        f"/investments/{pkg_id}",
+        headers=inv_hdrs,
+        json={
+            "amount": 200000.0,
+            "accepted_terms": True,
+            "accepted_risk_disclosure": True,
+        },
+    )
+    assert inv_res.status_code == 201, inv_res.text
+    assert (
+        await async_client.post(
+            "/disbursements/request", headers=coop_hdrs, json={"package_id": pkg_id}
+        )
+    ).status_code == 201
+
+    # 1. Non-admins cannot generate or inspect audit logs (403)
+    assert (
+        await async_client.post("/admin/audit-logs/generate", headers=coop_hdrs)
+    ).status_code == 403
+    assert (
+        await async_client.post("/admin/audit-logs/generate", headers=inv_hdrs)
+    ).status_code == 403
+
+    # 2. Admin triggers audit log generation across ALL system activity
+    gen1 = await async_client.post("/admin/audit-logs/generate", headers=admin_hdrs)
+    assert gen1.status_code == 200, gen1.text
+    g1_body = gen1.json()
+    assert g1_body["status"] == "success"
+    assert g1_body["generated_count"] >= 6
+    assert g1_body["total_audit_logs"] >= g1_body["generated_count"]
+    assert "User" in g1_body["breakdown_by_category"]
+    assert "Complaint" in g1_body["breakdown_by_category"]
+
+    # 3. Calling /generate a second time is strictly idempotent (0 new duplicates created!)
+    gen2 = await async_client.post("/admin/audit-logs/generate", headers=admin_hdrs)
+    assert gen2.status_code == 200
+    assert gen2.json()["generated_count"] == 0
+    assert gen2.json()["total_audit_logs"] == g1_body["total_audit_logs"]
+
+    # 4. Admin can fetch summary & list all logs (with filters + CSV export)
+    summary = await async_client.get("/admin/audit-logs/summary", headers=admin_hdrs)
+    assert summary.status_code == 200, summary.text
+    assert summary.json()["total_logs"] == g1_body["total_audit_logs"]
+    cats = {c["category"] for c in summary.json()["categories"]}
+    assert {"User", "Farmer", "Package", "Investment", "Agreement", "Disbursement", "Complaint"}.issubset(cats)
+
+    all_logs = await async_client.get(
+        "/admin/audit-logs", params={"page_size": 50}, headers=admin_hdrs
+    )
+    assert all_logs.status_code == 200
+    assert all_logs.json()["total"] == g1_body["total_audit_logs"]
+
+    pkg_logs = await async_client.get(
+        "/admin/audit-logs",
+        params={"category": "Package", "entity_id": pkg_id},
+        headers=admin_hdrs,
+    )
+    assert pkg_logs.status_code == 200
+    assert pkg_logs.json()["total"] >= 1
+
+    csv_logs = await async_client.get(
+        "/admin/audit-logs", params={"format": "csv"}, headers=admin_hdrs
+    )
+    assert csv_logs.status_code == 200
+    assert "text/csv" in csv_logs.headers["content-type"]
+    assert "actor_email" in csv_logs.text
+
+    # 5. Admin can view individual audit log details (with actor_role, metadata_json, and hydrated related_entity!)
+    sample_pkg_log_id = pkg_logs.json()["items"][0]["id"]
+    detail = await async_client.get(
+        f"/admin/audit-logs/{sample_pkg_log_id}", headers=admin_hdrs
+    )
+    assert detail.status_code == 200, detail.text
+    detail_body = detail.json()
+    assert detail_body["id"] == sample_pkg_log_id
+    assert detail_body["actor_role"] in {"ADMIN", "COOPERATIVE", "INVESTOR"}
+    assert detail_body["related_entity"] is not None
+    assert detail_body["related_entity"]["type"] == "package"
+    assert detail_body["related_entity"]["title"] == "Audit Trail Soy Package"
+
+    # Unknown log ID returns 404
+    missing = await async_client.get(
+        f"/admin/audit-logs/{uuid.uuid4()}", headers=admin_hdrs
+    )
+    assert missing.status_code == 404
+
+
+
 
 
 

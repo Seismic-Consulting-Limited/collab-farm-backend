@@ -438,6 +438,20 @@ class InvestmentService:
             entity_id=new_investment.id,
             link=f"/packages/{package.id}",
         )
+        add_audit_log(
+            self.db,
+            actor=user,
+            action="Investment created",
+            description=f"Invested ₦{investment_amount:,.2f} in '{pkg_title}' ({unique_ref}).",
+            category="Investment",
+            entity_type="investment",
+            entity_id=new_investment.id,
+            metadata_json={
+                "package_id": str(package.id),
+                "amount": investment_amount,
+                "reference": unique_ref,
+            },
+        )
 
         # --- 7.5. Link or Create Investment Agreement Record ---
         if existing_agreement is not None:
