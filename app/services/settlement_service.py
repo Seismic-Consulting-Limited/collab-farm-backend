@@ -61,11 +61,11 @@ class SettlementService:
 
     @staticmethod
     def _net_settlement_percentage(package: Package) -> float:
-        return max(
-            float(package.expected_roi or 0.0)
-            - float(package.cooperative_share or 0.0),
-            0.0,
-        )
+        gross_roi = max(float(package.expected_roi or 0.0), 0.0)
+        cooperative_share = min(max(float(package.cooperative_share or 0.0), 0.0), 100.0)
+        # cooperative_share is a percentage of the profit, not percentage points
+        # subtracted from the package ROI.
+        return gross_roi * (1.0 - cooperative_share / 100.0)
 
     @classmethod
     def _amount_due(cls, settlement: Settlement) -> Decimal:
@@ -121,8 +121,12 @@ class SettlementService:
 
     @staticmethod
     def _coop_share_amount(principal: Decimal, package: Package) -> Decimal:
-        coop_rate = Decimal(str(float(package.cooperative_share or 0.0)))
-        return (principal * coop_rate / Decimal("100")).quantize(Decimal("0.01"))
+        gross_roi = Decimal(str(max(float(package.expected_roi or 0.0), 0.0)))
+        coop_rate = Decimal(
+            str(min(max(float(package.cooperative_share or 0.0), 0.0), 100.0))
+        )
+        gross_profit = principal * gross_roi / Decimal("100")
+        return (gross_profit * coop_rate / Decimal("100")).quantize(Decimal("0.01"))
 
     @classmethod
     def _interest_amount(cls, principal: Decimal, package: Package) -> Decimal:
@@ -414,16 +418,14 @@ class SettlementService:
             )
         return results
 
-    @staticmethod
-    def _package_settlement_summary(package: Package) -> dict:
+    @classmethod
+    def _package_settlement_summary(cls, package: Package) -> dict:
         pending_investments = [
             investment
             for investment in package.investments
             if investment.status != InvestmentStatus.REPAID
         ]
-        expected_roi_pct = float(package.expected_roi or 0.0)
-        cooperative_share_pct = float(package.cooperative_share or 0.0)
-        investor_roi_pct = max(expected_roi_pct - cooperative_share_pct, 0.0)
+        investor_roi_pct = cls._net_settlement_percentage(package)
         expected_return_amount = sum(
             float(investment.amount or 0.0) * investor_roi_pct / 100
             for investment in pending_investments
@@ -453,11 +455,11 @@ class SettlementService:
             "status": status,
         }
 
-    @staticmethod
-    def _package_investors_to_settle(package: Package) -> list[InvestorToSettleSchema]:
-        expected_roi_pct = float(package.expected_roi or 0.0)
-        cooperative_share_pct = float(package.cooperative_share or 0.0)
-        investor_roi_pct = max(expected_roi_pct - cooperative_share_pct, 0.0)
+    @classmethod
+    def _package_investors_to_settle(
+        cls, package: Package
+    ) -> list[InvestorToSettleSchema]:
+        investor_roi_pct = cls._net_settlement_percentage(package)
         investors = []
         for investment in package.investments:
             if investment.status == InvestmentStatus.REPAID:

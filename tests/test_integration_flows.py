@@ -742,7 +742,7 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     assert ready_queue.json()["items"][0]["id"] == str(settlement.id)
     assert ready_queue.json()["items"][0]["investors_paid"] is False
 
-    # 8. Admin sends verified Tranche 1 settlement funds (150,000 principal + 15% net interest = 172,500 NGN) back to investor wallet
+    # 8. Admin sends verified Tranche 1 settlement funds (150,000 principal + 17.46% net interest = 176,190 NGN) back to investor wallet
     # Non-admins cannot trigger payout (403)
     assert (
         await async_client.post(
@@ -758,9 +758,9 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     pay_body = pay_res.json()
     assert pay_body["investors_paid_count"] == 1
     assert float(pay_body["total_principal_paid"]) == 150000.0
-    assert float(pay_body["total_interest_paid"]) == 22500.0
-    assert float(pay_body["total_paid_to_investors"]) == 172500.0
-    assert float(pay_body["payouts"][0]["new_available_balance"]) == 172500.0
+    assert float(pay_body["total_interest_paid"]) == 26190.0
+    assert float(pay_body["total_paid_to_investors"]) == 176190.0
+    assert float(pay_body["payouts"][0]["new_available_balance"]) == 176190.0
 
     # Double-paying the same settlement is blocked (409)
     dup_pay = await async_client.post(
@@ -779,14 +779,14 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
     # Investor wallet now holds 172,500 NGN as settled & withdrawable available_balance, locked_funds = 350,000
     inv_wallet = await async_client.get("/wallet/overview", headers=inv_hdrs)
     assert inv_wallet.status_code == 200, inv_wallet.text
-    assert float(inv_wallet.json()["available_balance"]) == 172500.0
+    assert float(inv_wallet.json()["available_balance"]) == 176190.0
     assert float(inv_wallet.json()["locked_funds"]) == 350000.0
-    assert float(inv_wallet.json()["settled_funds"]) == 172500.0
+    assert float(inv_wallet.json()["settled_funds"]) == 176190.0
 
     # Investor sees the Return transaction in their wallet ledger
     inv_txs = await async_client.get("/wallet/transactions", headers=inv_hdrs)
     assert any(
-        tx["type"] == "Return" and float(tx["amount"]) == 172500.0
+        tx["type"] == "Return" and float(tx["amount"]) == 176190.0
         for tx in inv_txs.json()
     )
 
@@ -795,7 +795,7 @@ async def test_disbursement_to_settlement_confirmation_and_rejection(
         "/wallet/withdraw",
         headers=inv_hdrs,
         json={
-            "amount": 172500.0,
+            "amount": 176190.0,
             "bank_code": "058",
             "account_number": "0123456789",
         },
@@ -2293,7 +2293,7 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     inv1_hdrs = await login_headers(async_client, "inv1.stl@collabfarm.com")
     inv2_hdrs = await login_headers(async_client, "inv2.stl@collabfarm.com")
 
-    # 1. Create 1,000,000 NGN package (20% expected ROI, 5% cooperative share -> 15% net investor ROI)
+    # 1. Create 1,000,000 NGN package (20% expected ROI, 5% of profit to cooperative -> 19% net investor ROI)
     pkg_res = await async_client.post(
         "/packages/",
         headers=coop_hdrs,
@@ -2390,10 +2390,10 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     assert by_inv_coop[inv1_id]["farmers_count"] == 2
     assert float(by_inv_coop[inv1_id]["amount_invested"]) == 1000000.0
     assert by_inv_coop[inv1_id]["cooperative_share_percentage"] == 5.0
-    assert float(by_inv_coop[inv1_id]["cooperative_share_amount"]) == 50000.0
-    assert by_inv_coop[inv1_id]["investor_roi_percentage"] == 15.0
-    assert float(by_inv_coop[inv1_id]["interest_amount"]) == 150000.0
-    assert float(by_inv_coop[inv1_id]["amount_to_be_settled"]) == 1150000.0
+    assert float(by_inv_coop[inv1_id]["cooperative_share_amount"]) == 10000.0
+    assert by_inv_coop[inv1_id]["investor_roi_percentage"] == 19.0
+    assert float(by_inv_coop[inv1_id]["interest_amount"]) == 190000.0
+    assert float(by_inv_coop[inv1_id]["amount_to_be_settled"]) == 1190000.0
     assert by_inv_coop[inv1_id]["can_report_return"] is True
     assert by_inv_coop[inv1_id]["cooperative_returned"] is False
 
@@ -2404,14 +2404,15 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     assert coop_detail.status_code == 200, coop_detail.text
     farmers_by_name = {f["farmer_name"]: f for f in coop_detail.json()["farmers"]}
     assert float(farmers_by_name["Musa Bello"]["disbursed_amount"]) == 180000.0
-    assert float(farmers_by_name["Musa Bello"]["cooperative_share_amount"]) == 9000.0
-    assert float(farmers_by_name["Musa Bello"]["interest_amount"]) == 27000.0
-    assert float(farmers_by_name["Musa Bello"]["amount_to_be_settled"]) == 207000.0
+    assert float(farmers_by_name["Musa Bello"]["cooperative_share_amount"]) == 1800.0
+    assert float(farmers_by_name["Musa Bello"]["interest_amount"]) == 34200.0
+    assert float(farmers_by_name["Musa Bello"]["amount_to_be_settled"]) == 214200.0
     assert float(farmers_by_name["Amina Sule"]["disbursed_amount"]) == 120000.0
-    assert float(farmers_by_name["Amina Sule"]["cooperative_share_amount"]) == 6000.0
-    assert float(farmers_by_name["Amina Sule"]["amount_to_be_settled"]) == 138000.0
+    assert float(farmers_by_name["Amina Sule"]["cooperative_share_amount"]) == 1200.0
+    assert float(farmers_by_name["Amina Sule"]["interest_amount"]) == 22800.0
+    assert float(farmers_by_name["Amina Sule"]["amount_to_be_settled"]) == 142800.0
 
-    # 4. Cooperative reports settled funds back (removes 5% coop share = 15,000; returns 345,000 to admin)
+    # 4. Cooperative reports settled funds back (keeps 5% of the 60,000 profit = 3,000; returns 357,000 to admin)
     ret_res = await async_client.patch(
         f"/settlements/investments/{inv1_id}/return",
         headers=coop_hdrs,
@@ -2421,9 +2422,9 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     ret_body = ret_res.json()
     assert ret_body["settlements_reported_count"] == 2
     assert float(ret_body["principal_returned"]) == 300000.0
-    assert float(ret_body["cooperative_share_retained"]) == 15000.0
-    assert float(ret_body["investor_interest_returned"]) == 45000.0
-    assert float(ret_body["total_returned_to_admin"]) == 345000.0
+    assert float(ret_body["cooperative_share_retained"]) == 3000.0
+    assert float(ret_body["investor_interest_returned"]) == 57000.0
+    assert float(ret_body["total_returned_to_admin"]) == 357000.0
 
     # 5. Admin checks /settlements/investments -> sees cooperative returned, awaiting verification
     admin_list_pre = await async_client.get("/settlements/investments", headers=admin_hdrs)
@@ -2446,14 +2447,14 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     assert verify_res.status_code == 200, verify_res.text
     verify_body = verify_res.json()
     assert verify_body["receipt_verified"] is True
-    assert float(verify_body["amount_credited_to_admin_wallet"]) == 345000.0
-    assert verify_body["admin_wallet_new_balance"] == 1545000.0
+    assert float(verify_body["amount_credited_to_admin_wallet"]) == 357000.0
+    assert verify_body["admin_wallet_new_balance"] == 1557000.0
 
     admin_wallet_after_verify = await async_client.get(
         "/admin/disbursements/wallet/overview", headers=admin_hdrs
     )
-    assert admin_wallet_after_verify.json()["total_settlements_received"] == 345000.0
-    assert admin_wallet_after_verify.json()["available_balance"] == 1545000.0
+    assert admin_wallet_after_verify.json()["total_settlements_received"] == 357000.0
+    assert admin_wallet_after_verify.json()["available_balance"] == 1557000.0
 
     # Admin detail now shows verified_payable_amount = 345,000 for Inv1 and can_pay_investor = True
     admin_detail = await async_client.get(
@@ -2461,9 +2462,9 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     )
     assert admin_detail.status_code == 200, admin_detail.text
     assert admin_detail.json()["cooperative_return_verified"] is True
-    assert float(admin_detail.json()["verified_payable_amount"]) == 345000.0
+    assert float(admin_detail.json()["verified_payable_amount"]) == 357000.0
     assert admin_detail.json()["can_pay_investor"] is True
-    assert admin_detail.json()["admin_wallet_available_balance"] == 1545000.0
+    assert admin_detail.json()["admin_wallet_available_balance"] == 1557000.0
     assert len(admin_detail.json()["farmers"]) == 2
 
     # 7. Admin selects Investor 1's investment and pays out to Investor 1's wallet -> moves 345,000 from Admin Wallet to Inv1 Wallet
@@ -2473,15 +2474,15 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     assert pay_inv1.status_code == 200, pay_inv1.text
     p1 = pay_inv1.json()
     assert float(p1["principal_paid"]) == 300000.0
-    assert float(p1["interest_paid"]) == 45000.0
-    assert float(p1["total_credited"]) == 345000.0
-    assert float(p1["investor_new_available_balance"]) == 345000.0
+    assert float(p1["interest_paid"]) == 57000.0
+    assert float(p1["total_credited"]) == 357000.0
+    assert float(p1["investor_new_available_balance"]) == 357000.0
     assert p1["admin_wallet_new_balance"] == 1200000.0
 
     # Inv1 wallet shows 345,000 settled & withdrawable funds; duplicate pay blocked (409); Inv2 unaffected
     inv1_wallet = await async_client.get("/wallet/overview", headers=inv1_hdrs)
-    assert float(inv1_wallet.json()["available_balance"]) == 345000.0
-    assert float(inv1_wallet.json()["settled_funds"]) == 345000.0
+    assert float(inv1_wallet.json()["available_balance"]) == 357000.0
+    assert float(inv1_wallet.json()["settled_funds"]) == 357000.0
     assert (
         await async_client.post(
             f"/settlements/investments/{inv1_id}/pay-investor", headers=admin_hdrs
@@ -2496,8 +2497,8 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     final_admin_ov = await async_client.get(
         "/admin/disbursements/wallet/overview", headers=admin_hdrs
     )
-    assert final_admin_ov.json()["total_settlements_received"] == 345000.0
-    assert final_admin_ov.json()["total_paid_to_investors"] == 345000.0
+    assert final_admin_ov.json()["total_settlements_received"] == 357000.0
+    assert final_admin_ov.json()["total_paid_to_investors"] == 357000.0
     assert final_admin_ov.json()["available_balance"] == 1200000.0
 
     final_txs = await async_client.get(
@@ -2519,7 +2520,7 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
     assert grouped_stls.status_code == 200
     assert grouped_stls.json()["total"] == 1
     stl_row = grouped_stls.json()["items"][0]
-    assert float(stl_row["amount_to_be_settled"]) == 345000.0
+    assert float(stl_row["amount_to_be_settled"]) == 357000.0
     assert float(stl_row["amount_invested"]) == 1000000.0
     assert stl_row["transactions_count"] == 2
     assert stl_row["investors_paid"] is True
@@ -2529,14 +2530,14 @@ async def test_investment_settlements_admin_cooperative_and_wallet_sync(
         f"/settlements/{stl_row['id']}", headers=admin_hdrs
     )
     assert grouped_stl_detail.status_code == 200, grouped_stl_detail.text
-    assert float(grouped_stl_detail.json()["amount_to_be_settled"]) == 345000.0
+    assert float(grouped_stl_detail.json()["amount_to_be_settled"]) == 357000.0
     assert len(grouped_stl_detail.json()["transactions"]) == 2
 
     # Investor wallet also received ONE single Return transaction for 345,000 (not 2 separate tranche payouts!)
     inv1_txs = await async_client.get("/wallet/transactions", headers=inv1_hdrs)
     return_txs = [t for t in inv1_txs.json() if t["type"] == "Return"]
     assert len(return_txs) == 1
-    assert float(return_txs[0]["amount"]) == 345000.0
+    assert float(return_txs[0]["amount"]) == 357000.0
 
 
 @pytest.mark.asyncio

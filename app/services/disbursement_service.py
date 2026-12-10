@@ -444,11 +444,12 @@ class DisbursementService:
         total_settlements_received = 0.0
         for stl in verified_settlements:
             pkg = stl.package
-            net_roi = max(
-                float(getattr(pkg, "expected_roi", 0.0) or 0.0)
-                - float(getattr(pkg, "cooperative_share", 0.0) or 0.0),
-                0.0,
+            gross_roi = max(float(getattr(pkg, "expected_roi", 0.0) or 0.0), 0.0)
+            coop_share = min(
+                max(float(getattr(pkg, "cooperative_share", 0.0) or 0.0), 0.0),
+                100.0,
             )
+            net_roi = gross_roi * (1.0 - coop_share / 100.0)
             principal = float(stl.amount_settled or 0.0)
             total_settlements_received += round(principal * (1.0 + net_roi / 100.0), 2)
 
@@ -696,11 +697,12 @@ class DisbursementService:
                 pkg = rep.package
                 coop = getattr(pkg, "cooperative", None) if pkg else None
                 coop_name = _get_cooperative_display_name(coop) or "Cooperative"
-                net_roi = max(
-                    float(getattr(pkg, "expected_roi", 0.0) or 0.0)
-                    - float(getattr(pkg, "cooperative_share", 0.0) or 0.0),
-                    0.0,
+                gross_roi = max(float(getattr(pkg, "expected_roi", 0.0) or 0.0), 0.0)
+                coop_share = min(
+                    max(float(getattr(pkg, "cooperative_share", 0.0) or 0.0), 0.0),
+                    100.0,
                 )
+                net_roi = gross_roi * (1.0 - coop_share / 100.0)
                 principal = sum(float(r.amount_settled or 0.0) for r in group_rows)
                 net_amount = round(principal * (1.0 + net_roi / 100.0), 2)
                 entries.append(
