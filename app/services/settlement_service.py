@@ -71,9 +71,8 @@ class SettlementService:
     def _amount_due(cls, settlement: Settlement) -> Decimal:
         net_rate = Decimal(str(cls._net_settlement_percentage(settlement.package)))
         principal = Decimal(str(settlement.amount_settled or 0))
-        return (principal * (Decimal("1") + net_rate / Decimal("100"))).quantize(
-            Decimal("0.01")
-        )
+        profit = principal * net_rate / Decimal("100")
+        return (principal + profit).quantize(Decimal("0.01"))
 
     @staticmethod
     def _settlement_due_date(settlement: Settlement):
@@ -430,7 +429,8 @@ class SettlementService:
             for investment in pending_investments
         )
         expected_settlement_amount = sum(
-            float(investment.amount or 0.0) * (1 + investor_roi_pct / 100)
+            float(investment.amount or 0.0)
+            + float(investment.amount or 0.0) * investor_roi_pct / 100
             for investment in pending_investments
         )
         statuses = {investment.status for investment in pending_investments}
@@ -472,7 +472,7 @@ class SettlementService:
                     amount_invested=amount,
                     expected_return_amount=round(amount * investor_roi_pct / 100, 2),
                     expected_settlement_amount=round(
-                        amount * (1 + investor_roi_pct / 100), 2
+                        amount + (amount * investor_roi_pct / 100), 2
                     ),
                     status=str(getattr(investment.status, "value", investment.status)),
                 )
