@@ -191,18 +191,18 @@ class TestModelsAndUtils(unittest.TestCase):
             PackageCategory.POULTRY,
         ):
             plan = build_funding_plan(1000000.0, category)
-            self.assertEqual(len(plan), 4)
+            self.assertEqual(len(plan), 3)
             self.assertEqual(sum(t["share_percentage"] for t in plan), 100)
             self.assertAlmostEqual(sum(t["amount"] for t in plan), 1000000.0, places=2)
 
         t1_date = datetime(2026, 5, 10, tzinfo=timezone.utc)
         progress = calculate_funding_progress(
             amount=1000000.0,
-            total_released=450000.0,
-            release_events=[{"amount": 450000.0, "released_at": t1_date}],
+            total_released=550000.0,
+            release_events=[{"amount": 550000.0, "released_at": t1_date}],
             category=PackageCategory.CROP_FARMING,
         )
-        self.assertEqual(progress["release_percentage"], 45.0)
+        self.assertEqual(progress["release_percentage"], 55.0)
         self.assertEqual(progress["tranches"][0]["status"], "completed")
         self.assertEqual(progress["tranches"][0]["passed_at"], t1_date)
         self.assertEqual(progress["tranches"][1]["status"], "in_progress")

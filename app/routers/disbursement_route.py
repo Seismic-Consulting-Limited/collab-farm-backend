@@ -67,13 +67,13 @@ async def submit_disbursement_milestone(
     package_id: uuid.UUID = Form(...),
     title: str = Form(..., min_length=3, max_length=200),
     description: str = Form(..., min_length=10, max_length=10000),
-    tranche_number: Optional[int] = Form(None, ge=1, le=4),
+    tranche_number: Optional[int] = Form(None, ge=1, le=3),
     evidence: Optional[List[UploadFile]] = File(None),
     user: User = Depends(cooperative_write_access),
     session: AsyncSession = Depends(get_async_session),
 ):
     """
-    Submit milestone proof for the next tranche (tranches 2-4) and automatically
+    Submit milestone proof for the next tranche (tranches 2-3) and automatically
     request the next tranche disbursement to admins for verification & release.
     """
     return await DisbursementService(session).submit_milestone(

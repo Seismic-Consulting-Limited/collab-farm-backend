@@ -1,0 +1,2 @@
+id,reference,submitted_by_id,package_id,subject,category,description,evidence,status,acknowledgment_accepted,assigned_reviewer_id,outcome,explanation,created_at,updated_at
+64c58e2a-57d9-4cd3-afe8-a967aca37f47,CMP-DEV-001,4361e9ff-9bb6-4f84-b11f-c4c3a336f5e8,8d9cc338-839c-4656-95a7-993ab592326a,Requesting rainfall update for Kaduna Ginger Expansion,PACKAGE,Could the cooperative share the latest mid-month rainfall and soil moisture update?,[],OPEN,True,,,,2026-12-14T10:38:33.020865+00:00,2026-12-14T10:38:33.020875+00:00

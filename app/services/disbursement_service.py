@@ -1106,7 +1106,7 @@ class DisbursementService:
                 ],
             )
 
-        # Tranches 2..4 require an admin-approved milestone for this tranche.
+        # Tranches 2..3 require an admin-approved milestone for this tranche.
         milestone_stmt = (
             select(DisbursementMilestone)
             .where(
