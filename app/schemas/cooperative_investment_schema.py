@@ -47,9 +47,14 @@ class Metrics(BaseModel):
     trend_percentage: float
 
 
+class CountMetrics(BaseModel):
+    value: int
+    trend_percentage: float
+
+
 class CooperativeInvestmentSummary(BaseModel):
     total_invested: Metrics
-    active_investments: Metrics
+    active_investments: CountMetrics
     expected_settlement: Metrics
     overdue_investments: Metrics
 

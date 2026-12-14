@@ -17,6 +17,7 @@ from app.schemas.cooperative_investment_schema import (
     CooperativeInvestmentDisplayStatus,
     CooperativeInvestmentList,
     CooperativeInvestmentSummary,
+    CountMetrics,
     InvestmentFundingTranche,
     Metrics,
     PaginatedCooperativeInvestments,
@@ -40,8 +41,8 @@ class CooperativeInvestmentService:
                                   0.0).label("total"),
                     func.coalesce(
                         func.sum(case(
-                            (Investment.status == InvestmentStatus.ACTIVE, Investment.amount), else_=0.0)),
-                        0.0,
+                            (Investment.status == InvestmentStatus.ACTIVE, 1), else_=0)),
+                        0,
                     ).label("active"),
                     func.coalesce(
                         func.sum(
@@ -81,8 +82,8 @@ class CooperativeInvestmentService:
                 value=float(current.total),
                 trend_percentage=calc_trend(current.total, prev.total),
             ),
-            active_investments=Metrics(
-                value=float(current.active),
+            active_investments=CountMetrics(
+                value=int(current.active),
                 trend_percentage=calc_trend(current.active, prev.active),
             ),
             expected_settlement=Metrics(
