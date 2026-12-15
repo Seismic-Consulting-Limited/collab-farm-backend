@@ -3183,6 +3183,166 @@ async def test_admin_audit_log_generation_listing_and_detail_flow(
     assert missing.status_code == 404
 
 
+@pytest.mark.asyncio
+async def test_credit_assessment_accessible_to_investors_admins_and_cooperatives(
+    async_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+):
+    from app.models.farmer_model import Farm, FarmStatus
+    from app.models.package_model import Package, PackageStatus
+    from app.schemas.farmer_schema import FarmingCategory
+
+    await create_user_in_db(
+        db_session, email="admin.credit@collabfarm.com", role=UserRole.ADMIN
+    )
+    coop1 = await create_user_in_db(
+        db_session,
+        email="coop1.credit@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.APPROVED,
+    )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop1.id,
+        cooperative_name="Kaduna Prime Cooperative",
+        account_number="0123456789",
+        bank_name="Access Bank",
+    )
+    coop2 = await create_user_in_db(
+        db_session,
+        email="coop2.credit@collabfarm.com",
+        role=UserRole.COOPERATIVE,
+        verification_status=VerificationStatus.PENDING,
+    )
+    await create_cooperative_profile_in_db(
+        db_session,
+        user_id=coop2.id,
+        cooperative_name="Pending Valley Cooperative",
+    )
+    investor = await create_user_in_db(
+        db_session,
+        email="inv.credit@collabfarm.com",
+        role=UserRole.INVESTOR,
+        verification_status=VerificationStatus.APPROVED,
+    )
+
+    farmer1 = await create_farmer_in_db(
+        db_session, cooperative_id=coop1.id, full_name="Musa Credit", nin="77001122334"
+    )
+    db_session.add(
+        Farm(
+            farmer_id=farmer1.id,
+            name="Zaria Maize Plot",
+            location="Zaria, Kaduna",
+            size_in_hectares=5.0,
+            farming_category=FarmingCategory.CROP_FARMING,
+            status=FarmStatus.ACTIVE,
+        )
+    )
+    await db_session.commit()
+
+    admin_hdrs = await login_headers(async_client, "admin.credit@collabfarm.com")
+    coop1_hdrs = await login_headers(async_client, "coop1.credit@collabfarm.com")
+    coop2_hdrs = await login_headers(async_client, "coop2.credit@collabfarm.com")
+    inv_hdrs = await login_headers(async_client, "inv.credit@collabfarm.com")
+
+    # Create 2 packages for coop1: 1 approved + completed (provides repayment & performance history), 1 pending
+    pkg1_res = await async_client.post(
+        "/packages/",
+        headers=coop1_hdrs,
+        json=build_package_payload(
+            str(farmer1.id),
+            title="Completed Maize Pool",
+            fund_amount=500000.0,
+            expected_roi=18.0,
+            expected_return_min=18.0,
+            expected_return_max=22.0,
+        ),
+    )
+    assert pkg1_res.status_code == 201, pkg1_res.text
+    pkg1_id = pkg1_res.json()["id"]
+    await async_client.patch(
+        f"/admin/packages/{pkg1_id}/review",
+        headers=admin_hdrs,
+        json={"action": "APPROVE"},
+    )
+    pkg1_obj = await db_session.get(Package, uuid.UUID(pkg1_id))
+    pkg1_obj.status = PackageStatus.COMPLETED
+    await db_session.commit()
+
+    pkg2_res = await async_client.post(
+        "/packages/",
+        headers=coop1_hdrs,
+        json=build_package_payload(
+            str(farmer1.id),
+            title="Pending Ginger Pool",
+        ),
+    )
+    assert pkg2_res.status_code == 201, pkg2_res.text
+    pkg2_id = pkg2_res.json()["id"]
+
+    # 1. Investor CAN view cooperative assessment, package assessment (approved), and list approved cooperatives
+    inv_coop = await async_client.get(
+        f"/credit-assessments/cooperatives/{coop1.id}", headers=inv_hdrs
+    )
+    assert inv_coop.status_code == 200, inv_coop.text
+    body = inv_coop.json()
+    assert body["cooperative_id"] == str(coop1.id)
+    assert body["cooperative_name"] == "Kaduna Prime Cooperative"
+    assert body["assessment_status"] == "COMPLETE"
+    assert body["score"] is not None and body["score"] > 0
+    assert body["rating"] in {"STRONG", "MODERATE", "WEAK"}
+    assert len(body["completeness_checks"]) == 5
+    assert all(c["passed"] is True for c in body["completeness_checks"])
+
+    inv_pkg = await async_client.get(
+        f"/credit-assessments/packages/{pkg1_id}", headers=inv_hdrs
+    )
+    assert inv_pkg.status_code == 200, inv_pkg.text
+    assert inv_pkg.json()["package_id"] == pkg1_id
+    assert inv_pkg.json()["assessment_status"] == "COMPLETE"
+
+    # Investor gets 404 for unapproved/pending package
+    inv_pending_pkg = await async_client.get(
+        f"/credit-assessments/packages/{pkg2_id}", headers=inv_hdrs
+    )
+    assert inv_pending_pkg.status_code == 404
+
+    # Investor listing sees approved cooperative(s)
+    inv_list = await async_client.get("/credit-assessments/cooperatives", headers=inv_hdrs)
+    assert inv_list.status_code == 200
+    assert inv_list.json()["total"] == 1
+    assert inv_list.json()["items"][0]["cooperative_id"] == str(coop1.id)
+
+    # 2. Admin can view all cooperatives & even pending packages
+    admin_list = await async_client.get(
+        "/credit-assessments/cooperatives", headers=admin_hdrs
+    )
+    assert admin_list.status_code == 200
+    assert admin_list.json()["total"] == 2
+    assert (
+        await async_client.get(
+            f"/credit-assessments/packages/{pkg2_id}", headers=admin_hdrs
+        )
+    ).status_code == 200
+
+    # 3. Cooperative can view its own assessment (/me & by ID) but NOT another cooperative's (403)
+    me_res = await async_client.get("/credit-assessments/me", headers=coop1_hdrs)
+    assert me_res.status_code == 200
+    assert me_res.json()["cooperative_id"] == str(coop1.id)
+
+    forbidden_other = await async_client.get(
+        f"/credit-assessments/cooperatives/{coop1.id}", headers=coop2_hdrs
+    )
+    assert forbidden_other.status_code == 403
+
+    # Non-cooperative calling /me gets 403
+    assert (
+        await async_client.get("/credit-assessments/me", headers=inv_hdrs)
+    ).status_code == 403
+
+
+
 
 
 
