@@ -64,6 +64,12 @@ async def list_cooperative_credit_assessments(
     response_model=CooperativeCreditAssessmentRead,
     status_code=status.HTTP_200_OK,
 )
+@router.get(
+    "/cooperative/{cooperative_id}",
+    response_model=CooperativeCreditAssessmentRead,
+    status_code=status.HTTP_200_OK,
+    include_in_schema=False,
+)
 async def get_cooperative_credit_assessment(
     cooperative_id: uuid.UUID,
     user: User = Depends(current_active_user),
@@ -83,6 +89,12 @@ async def get_cooperative_credit_assessment(
     "/packages/{package_id}",
     response_model=CooperativeCreditAssessmentRead,
     status_code=status.HTTP_200_OK,
+)
+@router.get(
+    "/package/{package_id}",
+    response_model=CooperativeCreditAssessmentRead,
+    status_code=status.HTTP_200_OK,
+    include_in_schema=False,
 )
 async def get_package_credit_assessment(
     package_id: uuid.UUID,

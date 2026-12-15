@@ -3302,6 +3302,18 @@ async def test_credit_assessment_accessible_to_investors_admins_and_cooperatives
     assert inv_pkg.json()["package_id"] == pkg1_id
     assert inv_pkg.json()["assessment_status"] == "COMPLETE"
 
+    # Singular path aliases also work for frontend compatibility
+    assert (
+        await async_client.get(
+            f"/credit-assessments/cooperative/{coop1.id}", headers=inv_hdrs
+        )
+    ).status_code == 200
+    assert (
+        await async_client.get(
+            f"/credit-assessments/package/{pkg1_id}", headers=inv_hdrs
+        )
+    ).status_code == 200
+
     # Investor gets 404 for unapproved/pending package
     inv_pending_pkg = await async_client.get(
         f"/credit-assessments/packages/{pkg2_id}", headers=inv_hdrs

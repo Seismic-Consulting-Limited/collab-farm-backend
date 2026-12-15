@@ -10,6 +10,7 @@ from app.credit.cooperative_assessment import assess_cooperative
 from app.models.cooperative_investment_model import Investment, InvestmentStatus
 from app.models.farmer_model import Farmer, FarmerVerificationStatus
 from app.models.package_model import Package, PackageReviewStatus, PackageStatus
+from app.models.profile_model import CooperativeProfile
 from app.models.settlement_model import Settlement, SettlementStatus
 from app.models.user_model import User, UserRole, VerificationStatus
 from app.schemas.credit_assessment_schema import (
@@ -206,6 +207,18 @@ class CreditAssessmentService:
         )
         coop = (await self.session.execute(stmt)).unique().scalar_one_or_none()
         if not coop:
+            # Also support lookup by CooperativeProfile.id in case frontend passes profile ID
+            profile_stmt = (
+                select(User)
+                .join(CooperativeProfile, CooperativeProfile.user_id == User.id)
+                .where(
+                    CooperativeProfile.id == cooperative_id,
+                    User.role == UserRole.COOPERATIVE,
+                )
+                .options(selectinload(User.cooperative_profile))
+            )
+            coop = (await self.session.execute(profile_stmt)).unique().scalar_one_or_none()
+        if not coop:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Cooperative not found.",
@@ -234,12 +247,12 @@ class CreditAssessmentService:
         cooperative_id: uuid.UUID,
         viewer: User,
     ) -> CooperativeCreditAssessmentRead:
-        if viewer.role == UserRole.COOPERATIVE and viewer.id != cooperative_id:
+        coop = await self._load_cooperative(cooperative_id)
+        if viewer.role == UserRole.COOPERATIVE and viewer.id != coop.id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Cooperatives can only view their own credit assessment.",
             )
-        coop = await self._load_cooperative(cooperative_id)
         return await self._build_assessment(coop)
 
     async def get_package_assessment(
