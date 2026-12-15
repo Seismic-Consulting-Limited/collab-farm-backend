@@ -1,3 +1,4 @@
+
 from contextlib import asynccontextmanager
 import os
 from dotenv import load_dotenv
@@ -6,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
+
 from app.db import create_db_and_tables
 from app.users import (
     auth_backend,
@@ -14,12 +16,17 @@ from app.users import (
     SECRET,
 )
 from app.schemas.user_schema import UserRead, UserUpdate
+
 from app.routers.profile_route import router as onboarding_router
 from app.routers.auth_route import router as auth_router
 from app.routers.package_route import router as packages_router
 from app.routers.farmer_route import router as farmer_router
+
 from app.routers.cooperative_dashboard_route import (
     router as cooperative_dashboard_router
+)
+from app.routers.credit_assessment_route import (
+    router as credit_assessment_router
 )
 from app.routers.cooperative_investment_route import (
     router as cooperative_investment_router
@@ -68,6 +75,7 @@ async def lifespan(app: FastAPI):
         await create_db_and_tables()
     yield
 
+
 app = FastAPI(
     title="CollabFarm",
     debug=DEBUG,
@@ -78,6 +86,7 @@ app = FastAPI(
 @app.get("/health", tags=["Health"])
 async def health_check():
     return {"status": "ok"}
+
 
 app.state.limiter = limiter
 app.add_exception_handler(
@@ -101,6 +110,7 @@ extra_origins = [
 frontend_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
 if frontend_url and frontend_url != "*":
     extra_origins.append(frontend_url)
+
 for origin in extra_origins:
     if origin not in origins:
         origins.append(origin)
@@ -135,7 +145,9 @@ app.include_router(
     onboarding_router,
     prefix="/onboard",
 )
+
 app.include_router(cooperative_dashboard_router)
+app.include_router(credit_assessment_router)
 app.include_router(packages_router)
 app.include_router(farmer_router)
 app.include_router(admin_farmer_router)
