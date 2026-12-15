@@ -1,6 +1,6 @@
 import uuid
 from typing import Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class AssessmentComponentRead(BaseModel):
@@ -10,6 +10,10 @@ class AssessmentComponentRead(BaseModel):
     explanation: str
 
 
+# Backward-compatible alias
+CreditAssessmentComponent = AssessmentComponentRead
+
+
 class CompletenessCheckRead(BaseModel):
     key: str
     label: str
@@ -17,8 +21,10 @@ class CompletenessCheckRead(BaseModel):
 
 
 class CooperativeCreditAssessmentRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     cooperative_id: uuid.UUID
-    cooperative_name: str
+    cooperative_name: Optional[str] = None
     package_id: Optional[uuid.UUID] = None
     package_code: Optional[str] = None
     package_title: Optional[str] = None
@@ -29,6 +35,24 @@ class CooperativeCreditAssessmentRead(BaseModel):
     components: Dict[str, AssessmentComponentRead]
     completeness_checks: List[CompletenessCheckRead] = Field(default_factory=list)
     decision_note: str
+    harvest_coverage_note: str = (
+        "Uses package expected-return estimates as a proxy. "
+        "This is not verified harvest revenue."
+    )
+
+
+class CreditAssessmentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    cooperative_id: str
+    cooperative_name: Optional[str]
+    score: Optional[float]
+    maximum_score: int
+    rating: Optional[str]
+    assessment_status: str
+    components: dict[str, CreditAssessmentComponent]
+    decision_note: str
+    harvest_coverage_note: str
 
 
 class CooperativeCreditAssessmentListResponse(BaseModel):

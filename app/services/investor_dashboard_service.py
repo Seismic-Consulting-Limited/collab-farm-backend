@@ -1,4 +1,3 @@
-
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from math import ceil
@@ -685,36 +684,38 @@ class InvestorDashboardService:
             return data.get("amount", 0.0)
 
         return InvestorReportResponse(
-            generated_at=datetime.now(timezone.utc),
-            start_date=start_date,
-            end_date=end_date,
-            total_investments=total_count,
-            total_invested_amount=float(total_amount or 0.0),
-            pending_investments_count=get_status_count(
-                InvestmentStatus.PENDING
-            ),
-            active_investments_count=get_status_count(
-                InvestmentStatus.ACTIVE
-            ),
-            repaid_investments_count=get_status_count(
-                InvestmentStatus.REPAID
-            ),
-            overdue_investments_count=get_status_count(
-                InvestmentStatus.OVERDUE
-            ),
-            pending_amount=get_status_amount(
-                InvestmentStatus.PENDING
-            ),
-            active_amount=get_status_amount(
-                InvestmentStatus.ACTIVE
-            ),
-            repaid_amount=get_status_amount(
-                InvestmentStatus.REPAID
-            ),
-            overdue_amount=get_status_amount(
-                InvestmentStatus.OVERDUE
-            ),
-        )
+    generated_at=datetime.now(timezone.utc),
+    start_date=start_date,
+    end_date=end_date,
+    total_investments=total_count,
+    total_invested_amount=float(total_amount or 0.0),
+
+    pending_investments=get_status_count(
+        InvestmentStatus.PENDING
+    ),
+    active_investments=get_status_count(
+        InvestmentStatus.ACTIVE
+    ),
+    repaid_investments=get_status_count(
+        InvestmentStatus.REPAID
+    ),
+    overdue_investments=get_status_count(
+        InvestmentStatus.OVERDUE
+    ),
+
+    pending_amount=get_status_amount(
+        InvestmentStatus.PENDING
+    ),
+    active_amount=get_status_amount(
+        InvestmentStatus.ACTIVE
+    ),
+    repaid_amount=get_status_amount(
+        InvestmentStatus.REPAID
+    ),
+    overdue_amount=get_status_amount(
+        InvestmentStatus.OVERDUE
+    ),
+)
 
     # ---------------------------------------------------------
     # NEW: INVESTOR AUDIT LOGS

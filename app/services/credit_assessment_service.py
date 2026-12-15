@@ -19,6 +19,11 @@ from app.schemas.credit_assessment_schema import (
     CooperativeCreditAssessmentRead,
 )
 
+HARVEST_COVERAGE_NOTE = (
+    "Uses package expected-return estimates as a proxy. "
+    "This is not verified harvest revenue."
+)
+
 
 class CreditAssessmentService:
     def __init__(self, session: AsyncSession):
@@ -190,6 +195,7 @@ class CreditAssessmentService:
             },
             completeness_checks=completeness_checks,
             decision_note=result["decision_note"],
+            harvest_coverage_note=HARVEST_COVERAGE_NOTE,
         )
 
     async def _load_cooperative(self, cooperative_id: uuid.UUID) -> User:
@@ -205,6 +211,22 @@ class CreditAssessmentService:
                 detail="Cooperative not found.",
             )
         return coop
+
+    async def assess(self, cooperative_id: uuid.UUID) -> Optional[dict]:
+        """Backward-compatible helper returning the cooperative assessment dict."""
+        stmt = (
+            select(User)
+            .where(User.id == cooperative_id)
+            .options(selectinload(User.cooperative_profile))
+        )
+        coop = (await self.session.execute(stmt)).unique().scalar_one_or_none()
+        if coop is None:
+            return None
+        res = await self._build_assessment(coop)
+        return {
+            **res.model_dump(),
+            "cooperative_id": str(res.cooperative_id),
+        }
 
     async def get_cooperative_assessment(
         self,
